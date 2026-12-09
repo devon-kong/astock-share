@@ -281,7 +281,7 @@ export interface DailyReviewLegacyResponse {
 
 ### `GET /view/market_trends`
 Query Params:
-- `index`: `"399317" | "000001.SH" | "399001.SZ" | "399106.SZ" | "899050.BJ" | "000300" | "000852" | "399006" | "000688"`（默认 `"399317"`）
+- `index`: `"399317" | "000001.SH" | "399001.SZ" | "399106.SZ" | "899050.BJ" | "000300" | "000905" | "000852" | "399006" | "000688"`（默认 `"399317"`）
 - `market`: `"ALL" | "SSE" | "SZSE" | "BSE"`（默认 `"ALL"`，控制上涨占比、市值、资金流口径）
 - `interval`: `"auto" | "day" | "week" | "month"`（默认 `"auto"`：日线超过 260 根切周线，超过 1200 根切月线）
 - `from`: `YYYY-MM-DD`（可选）

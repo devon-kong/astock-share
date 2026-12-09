@@ -27,7 +27,7 @@ const signedYi = (yuan: number | null | undefined, digits = 1): string => {
 };
 
 /** 选中指数的日内 6 项结构拆解条 */
-export function IntradayStrip({ index }: { index: LegacyIndexSnapshot | null }) {
+export function IntradayStrip({ index, legacyDay }: { index: LegacyIndexSnapshot | null; legacyDay: string | null }) {
   if (!index) return null;
   const d = index.intraday;
   const items: { k: string; v: string; tone?: string; tip: string }[] = [
@@ -42,7 +42,7 @@ export function IntradayStrip({ index }: { index: LegacyIndexSnapshot | null }) 
     <div className="mb-4 rounded-xl border border-border/60 bg-muted/20 p-3">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className="font-semibold text-foreground">
-          {index.name}（{index.code}）日内结构拆解
+          {index.name}（{index.code}）日内结构拆解{legacyDay && `（${legacyDay} 历史库）`}
         </span>
         <span className="font-mono text-[11px] text-muted-foreground">
           开 {index.open?.toFixed(2) ?? "—"} · 高 {index.high?.toFixed(2) ?? "—"} · 低 {index.low?.toFixed(2) ?? "—"} · 收 {index.close?.toFixed(2) ?? "—"}

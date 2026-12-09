@@ -58,6 +58,7 @@ function normalizeTrendCode(code: string): string {
   if (c === "399106" || c === "399106.SZ" || c === "SZ399106") return "399106.SZ";
   if (c === "899050" || c === "899050.BJ" || c === "BJ899050") return "899050.BJ";
   if (c === "000300" || c === "000300.SH" || c === "SH000300") return "000300";
+  if (c === "000905" || c === "000905.SH" || c === "SH000905") return "000905";
   if (c === "000852" || c === "000852.SH" || c === "SH000852") return "000852";
   if (c === "399006" || c === "399006.SZ" || c === "SZ399006") return "399006";
   if (c === "000688" || c === "000688.SH" || c === "SH000688") return "000688";
@@ -151,7 +152,14 @@ export function DailyReview() {
   const [ovDone, setOvDone] = useState(false);
 
   // M1/M2: 历史库视图与同步状态
-  const [legacy, setLegacy] = useState<DailyReviewLegacyResponse | null>(null);
+  const bizDay = pageMeta ? pageMeta.context.review_date ?? pageMeta.context.last_trading_day : null;
+  const todayShanghai = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
+  // 今日/未来的日历链接等同于「最新」；业务日尚未加载时，先隔离早于今天的日期。
+  const isHistorical = selectedDate !== null && selectedDate < todayShanghai && (!bizDay || selectedDate < bizDay);
+  const legacyRequestDay = isHistorical ? selectedDate : null;
+  const [legacyResponse, setLegacy] = useState<DailyReviewLegacyResponse | null>(null);
+  // 切换日期后，不能在新查询返回前把上一屏的历史库读数挂在新日期下。
+  const legacy = legacyResponse?.meta.requested_date === legacyRequestDay && legacyResponse.market === market ? legacyResponse : null;
   const [legacyLoading, setLegacyLoading] = useState(false);
   const [legacyErr, setLegacyErr] = useState<string | null>(null);
   const legacySeqRef = useRef(0);
@@ -197,8 +205,8 @@ export function DailyReview() {
   }, []);
 
   useEffect(() => {
-    void loadLegacy(selectedDate, market);
-  }, [selectedDate, market, loadLegacy]);
+    void loadLegacy(legacyRequestDay, market);
+  }, [legacyRequestDay, market, loadLegacy]);
 
   // 加载同步状态（若运行中则每 3 秒轮询至结束）
   const fetchSyncStatus = useCallback(async () => {
@@ -221,12 +229,12 @@ export function DailyReview() {
       void fetchSyncStatus().then((st) => {
         if (st && !st.running) {
           setSyncMsg(st.last_error ? `同步结束（有告警）：${st.last_error}` : "同步完成，已刷新数据");
-          void loadLegacy(selectedDate, market);
+          void loadLegacy(legacyRequestDay, market);
         }
       });
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [syncStatus?.running, fetchSyncStatus, loadLegacy, selectedDate, market]);
+  }, [syncStatus?.running, fetchSyncStatus, loadLegacy, legacyRequestDay, market]);
 
   const triggerSync = async () => {
     if (syncTriggering || syncStatus?.running) return;
@@ -263,13 +271,13 @@ export function DailyReview() {
     void loadPage(false, m);
   };
 
-  const bizDay = pageMeta ? pageMeta.context.review_date ?? pageMeta.context.last_trading_day : null;
   const ctx = pageMeta?.context;
   const R = useMemo(() => parseReview(pageMeta), [pageMeta]);
   const palette = usePalette();
 
-  // 严格区分实时态与历史态：只有明确选了历史日期且早于实时业务日（或无实时业务日）才视为历史态
-  const isHistorical = selectedDate !== null && (!bizDay || selectedDate !== bizDay);
+  const legacyDay = legacy?.meta.resolved_date;
+  const mixedLegacyDay = !isHistorical && legacyDay && bizDay && legacyDay !== bizDay ? legacyDay : null;
+  const legacySuffix = mixedLegacyDay ? ` · ${mixedLegacyDay.slice(5)}` : "";
   const activeDay = isHistorical ? (legacy?.meta.resolved_date ?? selectedDate) : (bizDay ?? legacy?.meta.resolved_date ?? null);
 
   const [tiers, setTiers] = useState<ReviewTiersResult | null>(null);
@@ -412,6 +420,7 @@ export function DailyReview() {
       name: string;
       close: number | null;
       chg: number | null;
+      legacyFields: string;
       r20?: number | null;
       r60?: number | null;
     };
@@ -425,6 +434,7 @@ export function DailyReview() {
         name: li.name,
         close: li.close,
         chg: li.change_pct,
+        legacyFields: "点位、涨跌",
       });
     }
     // 2. 非历史态时，叠加实时中长线指数（沪深300、中证1000、创业板指、科创50 等，同时补充 20/60日涨跌）
@@ -438,13 +448,14 @@ export function DailyReview() {
           name: existing?.name ?? ti.name,
           close: ti.close ?? existing?.close ?? null,
           chg: ti.chg ?? existing?.chg ?? null,
+          legacyFields: [ti.close == null && existing?.close != null && "点位", ti.chg == null && existing?.chg != null && "涨跌"].filter(Boolean).join("、"),
           r20: ti.r20,
           r60: ti.r60,
         });
       }
     }
     // 排序：国证A指优先，其余按常见顺序
-    const order = ["399317", "000001.SH", "399001.SZ", "399106.SZ", "000300", "000852", "399006", "000688", "899050.BJ"];
+    const order = ["399317", "000001.SH", "399001.SZ", "399106.SZ", "000300", "000905", "000852", "399006", "000688", "899050.BJ"];
     return [...byCode.values()].sort((a, b) => {
       const ia = order.indexOf(a.trendCode);
       const ib = order.indexOf(b.trendCode);
@@ -541,7 +552,7 @@ export function DailyReview() {
           >
             <ChevronRight className="h-3.5 w-3.5" />
           </button>
-          {selectedDate !== null && (
+          {isHistorical && (
             <button
               type="button"
               onClick={() => handleSelectDate(null)}
@@ -575,7 +586,7 @@ export function DailyReview() {
           type="button"
           onClick={() => {
             if (!isHistorical) void loadPage(true);
-            void loadLegacy(selectedDate, market);
+            void loadLegacy(legacyRequestDay, market);
           }}
           disabled={reviewLoading || (!isHistorical && !dataReady) || legacyLoading}
           className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
@@ -707,7 +718,7 @@ export function DailyReview() {
 
           {/* 新增卡 A：沪深个股中位数与 ±3% 占比 */}
           <Stat
-            k="沪深个股中位数"
+            k={`沪深个股中位数${legacySuffix}`}
             tip="全市场沪深有效个股涨跌幅中位数，以及涨超 3% / 跌超 3% 的家数占比，反映多数个股的真实体感。"
             v={<span className={pctColor(legKpi?.median_pct)}>{pctText(legKpi?.median_pct)}</span>}
             sub={
@@ -722,7 +733,7 @@ export function DailyReview() {
 
           {/* 新增卡 B：大小盘风格差 300-1000 */}
           <Stat
-            k="大小盘风格差 (300−1000)"
+            k={`大小盘风格差 (300−1000)${legacySuffix}`}
             tip="沪深300 涨跌幅减去中证1000 涨跌幅（百分点）：正值表示大盘相对占优，负值表示中小盘相对占优。"
             v={<span className={pctColor(legKpi?.style_spread_1d_pp)}>{ppText(legKpi?.style_spread_1d_pp)}</span>}
             sub={
@@ -734,7 +745,7 @@ export function DailyReview() {
 
           {/* 新增卡 C：全市场大单/全单净流入 */}
           <Stat
-            k="大单 / 全单净流入"
+            k={`大单 / 全单净流入${legacySuffix}`}
             tip="大单净流入 = 超大单净流入 + 大单净流入（新浪四档资金口径），反映大额成交净方向。"
             v={<span className={pctColor(legKpi?.large_net)}>{signedYi(legKpi?.large_net)}</span>}
             sub={
@@ -749,7 +760,7 @@ export function DailyReview() {
 
           {/* 新增卡 D：总/流通市值与换手率 */}
           <Stat
-            k="总市值 / 换手率"
+            k={`总市值 / 换手率${legacySuffix}`}
             tip="全市场（或所选交易所）总市值、流通市值及全市场成交额 ÷ 流通市值换手率。"
             v={legKpi?.total_cap != null ? `${(legKpi.total_cap / 1e12).toFixed(2)} 万亿` : "—"}
             sub={
@@ -833,6 +844,7 @@ export function DailyReview() {
                     </div>
                     <p className={cn("mt-1 font-mono text-lg font-bold tabular-nums", pctColor(i.chg))}>{fmt(i.close)}</p>
                     <p className={cn("font-mono text-xs tabular-nums", pctColor(i.chg))}>{pctText(i.chg)}</p>
+                    {mixedLegacyDay && i.legacyFields && <p className="mt-1 text-[11px] text-muted-foreground">{i.legacyFields} · 历史库 {mixedLegacyDay.slice(5)}</p>}
                     {(i.r20 != null || i.r60 != null) && (
                       <p className="mt-1 text-[11px] text-muted-foreground">
                         20日 <span className={pctColor(i.r20)}>{pctText(i.r20, 1)}</span> · 60日 <span className={pctColor(i.r60)}>{pctText(i.r60, 1)}</span>
@@ -844,7 +856,7 @@ export function DailyReview() {
         </div>
 
         {/* 选中指数日内 6 项结构拆解条 */}
-        <IntradayStrip index={activeIntradayIndex} />
+        <IntradayStrip index={activeIntradayIndex} legacyDay={mixedLegacyDay} />
 
         {/* 全球市场快照 */}
         <div className="mb-2 flex items-center gap-2">

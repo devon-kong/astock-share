@@ -15,6 +15,7 @@ export const TREND_INDEX_OPTIONS: { code: string; label: string }[] = [
   { code: "399106.SZ", label: "深证综指 (399106)" },
   { code: "899050.BJ", label: "北证50 (899050)" },
   { code: "000300", label: "沪深300 (000300)" },
+  { code: "000905", label: "中证500 (000905)" },
   { code: "000852", label: "中证1000 (000852)" },
   { code: "399006", label: "创业板指 (399006)" },
   { code: "000688", label: "科创50 (000688)" },

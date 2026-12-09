@@ -129,8 +129,17 @@ test("real archive: contracts, units, PIT, overlays and read-only GETs", {skip:!
 
   const flow=await moneyFlow(ctx,{date:latest,horizon:"next_day"});
   closeTo(flow.kpis.total_net,3007219519.61);
-  assert.equal(flow.kpis.margin_date,"2026-12-04");
-  assert.equal(flow.kpis.margin_net,-14770750308);
+  // 两融披露可在收盘后补录：独立从原库核对最近一个三所完整披露日，而不固化某次同步的结果。
+  const archive=new DatabaseSync(source.sqlite,{readOnly:true});
+  try {
+    const expected=archive.prepare(`SELECT trade_date, SUM(net_minor)/100.0 AS net_yuan
+      FROM margin_flow_daily WHERE trade_date<=? AND scope_id IN ('SSE','SZSE','BSE')
+      AND buy_minor IS NOT NULL AND net_minor IS NOT NULL
+      GROUP BY trade_date HAVING COUNT(DISTINCT scope_id)=3 ORDER BY trade_date DESC LIMIT 1`).get(latest);
+    assert.ok(expected,"应有不晚于所选日的沪深京完整两融披露");
+    assert.equal(flow.kpis.margin_date,expected.trade_date);
+    assert.equal(flow.kpis.margin_net,expected.net_yuan);
+  } finally { archive.close(); }
   assert.equal(flow.tiers.rows.length,4);
   assert.equal(flow.trend_20d.length,20);
   assert.ok(flow.correlation.points.length>0 && flow.correlation.points.every(p=>p.date<latest && !p.is_selected));
@@ -157,6 +166,16 @@ test("real archive: contracts, units, PIT, overlays and read-only GETs", {skip:!
   assert.ok(snap.portfolio && !snap.sync);
   assert.deepEqual(fs.readdirSync(ctx.dataRoot),[]);
   assert.deepEqual(trackedFiles(),before);
+});
+
+test("中证500 chart selects its own live endpoint instead of the default benchmark", {skip:process.platform==="win32"}, async t=>{
+  const {ctx,root}=fixture(t,`#!/bin/sh
+[ "$4" = "sh000905" ] || exit 1
+printf '%s' '[["2026-12-04",100,105,99,104]]'
+`);
+  const trend=await marketTrends({...ctx,python:path.join(root,".venv/bin/python")},{index:"000905",from:"2026-12-04",to:"2026-12-04"});
+  assert.deepEqual(trend.index,{code:"000905",name:"中证500",source:"live_endpoint"});
+  assert.equal(trend.bars.at(-1)?.close,104);
 });
 
 test("absent archive returns explicit missing-data gaps and creates nothing",async t=>{

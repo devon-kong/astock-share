@@ -3,7 +3,7 @@ import { INDEX, INDEX_CODES, SCOPE, connectData, connectDay, fundamentals, key, 
 import { indexEndpoint } from "./live.ts";
 import { ServiceError, type ServiceContext } from "../../service.ts";
 
-const indexFrom = { "000300":"2005-01-04", "000852":"2014-10-17", "399006":"2010-06-01", "000688":"2020-07-23" };
+const indexFrom = { "000300":"2005-01-04", "000905":"2007-01-15", "000852":"2014-10-17", "399006":"2010-06-01", "000688":"2020-07-23" };
 const weekOf=(date:string)=>shiftDay(date,-((new Date(`${date}T00:00:00Z`).getUTCDay()+6)%7));
 export async function marketTrends(ctx: ServiceContext,q: Record<string,string>,signal?:AbortSignal) {
   signal?.throwIfAborted();

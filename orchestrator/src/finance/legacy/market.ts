@@ -11,7 +11,8 @@ export const SCOPE = { ALL:"ALL_A",SSE:"SSE_A",SZSE:"SZSE_A",BSE:"BSE_TOTAL" };
 export const INDEX = {
   "399317":{name:"国证A指",exchange:"ALL"},"000001.SH":{name:"上证综指",exchange:"SSE"},
   "399001.SZ":{name:"深证成指",exchange:"SZSE"},"399106.SZ":{name:"深证综指",exchange:"SZSE"},"899050.BJ":{name:"北证50",exchange:"BSE"},
-  "000300":{name:"沪深300",exchange:"ALL",live:"sh000300",pit:"sh.000300"},"000852":{name:"中证1000",exchange:"ALL",live:"sh000852",pit:"sh.000852"},
+  "000300":{name:"沪深300",exchange:"ALL",live:"sh000300",pit:"sh.000300"},"000905":{name:"中证500",exchange:"ALL",live:"sh000905",pit:"sh.000905"},
+  "000852":{name:"中证1000",exchange:"ALL",live:"sh000852",pit:"sh.000852"},
   "399006":{name:"创业板指",exchange:"SZSE",live:"sz399006",pit:"sz.399006"},"000688":{name:"科创50",exchange:"SSE",live:"sh000688",pit:null},
 } as const;
 export type Index = keyof typeof INDEX;
