@@ -1,3 +1,5 @@
+import { useMarketSync } from "@/hooks/useMarketSync";
+import { TradingDatePicker, shanghaiDay, validPickerDate } from "@/components/ui/TradingDatePicker";
 import { useState, useEffect, useRef, useMemo, useCallback, type ReactNode } from "react";
 import { backend, type PageBlock, type PageResult } from "@/lib/backend";
 import { Link, useSearchParams } from "react-router-dom";
@@ -24,7 +26,7 @@ import { BREADTH_RULE, SPECULATION_RULE, aboveMa, blockOf, parseReview, reviewLi
 import { MarketTrendChart } from "@/components/legacy/MarketTrendChart";
 import { ConnectAndEventsSection, IntradayStrip, MarketStructureSection } from "@/components/legacy/DailyReviewLegacyBlocks";
 import { LegacyInfoTip } from "@/components/legacy/LegacyInfoTip";
-import type { DailyReviewLegacyResponse, LegacyIndexSnapshot, MarketFilter, MarketSyncStatus } from "@/lib/legacyTypes";
+import type { DailyReviewLegacyResponse, LegacyIndexSnapshot, MarketFilter } from "@/lib/legacyTypes";
 import { cn } from "@/lib/utils";
 
 // A股红涨绿跌。全球市场（美股/港股指数）**也沿用红涨**——与整个看板及东财等中国平台一致，
@@ -64,8 +66,6 @@ function normalizeTrendCode(code: string): string {
   if (c === "000688" || c === "000688.SH" || c === "SH000688") return "000688";
   return c;
 }
-
-const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 function blockWhy(b: PageBlock | undefined): string {
   if (!b) return "这一块没有返回";
@@ -131,7 +131,7 @@ function Stat({ k, v, sub, tone, title, tip }: { k: string; v: ReactNode; sub?: 
 export function DailyReview() {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlDateRaw = searchParams.get("date");
-  const selectedDate = urlDateRaw && ISO_DAY.test(urlDateRaw) ? urlDateRaw : null;
+  const selectedDate = urlDateRaw && validPickerDate(urlDateRaw, undefined, shanghaiDay()) ? urlDateRaw : null;
 
   const [market, setMarket] = useState<MarketFilter>("ALL");
   const [trendIndex, setTrendIndex] = useState<string>("399317");
@@ -153,9 +153,9 @@ export function DailyReview() {
 
   // M1/M2: 历史库视图与同步状态
   const bizDay = pageMeta ? pageMeta.context.review_date ?? pageMeta.context.last_trading_day : null;
-  const todayShanghai = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Shanghai" });
+  const todayShanghai = shanghaiDay();
   // 今日/未来的日历链接等同于「最新」；业务日尚未加载时，先隔离早于今天的日期。
-  const isHistorical = selectedDate !== null && selectedDate < todayShanghai && (!bizDay || selectedDate < bizDay);
+  const isHistorical = selectedDate !== null && selectedDate < todayShanghai;
   const legacyRequestDay = isHistorical ? selectedDate : null;
   const [legacyResponse, setLegacy] = useState<DailyReviewLegacyResponse | null>(null);
   // 切换日期后，不能在新查询返回前把上一屏的历史库读数挂在新日期下。
@@ -164,9 +164,8 @@ export function DailyReview() {
   const [legacyErr, setLegacyErr] = useState<string | null>(null);
   const legacySeqRef = useRef(0);
 
-  const [syncStatus, setSyncStatus] = useState<MarketSyncStatus | null>(null);
-  const [syncTriggering, setSyncTriggering] = useState(false);
-  const [syncMsg, setSyncMsg] = useState<string | null>(null);
+  const sync = useMarketSync();
+  const syncStatus = sync.status;
 
   const loadPage = async (refresh = false, view: ViewMode = mode) => {
     if (fetchingRef.current || reviewLoading) return;
@@ -176,7 +175,7 @@ export function DailyReview() {
     const globalTask = api.globalIndices(refresh).then(setGlobalIdx)
       .catch((e) => setGlobalErr(e instanceof Error ? e.message : "全球指数获取失败"))
       .finally(() => setGlobalDone(true));
-    const pageTask = backend.page("review", { ...(refresh ? { refresh: true } : {}), ...(view === "live" ? { mode: "live" as const } : {}) })
+    const pageTask = backend.reviewDashboard({ ...(refresh ? { refresh: true } : {}), ...(view === "live" ? { mode: "live" as const } : {}) })
       .then(setPageMeta)
       .catch((e) => { setPageMeta(null); setPageErr(e instanceof Error ? e.message : String(e)); })
       .finally(() => setOvDone(true));
@@ -184,7 +183,7 @@ export function DailyReview() {
     fetchingRef.current = false;
   };
 
-  useEffect(() => { void loadPage(); }, []);
+  useEffect(() => { if (!isHistorical) void loadPage(); }, [isHistorical]);
 
   // 加载历史库每日复盘视图（最新态也同时拉取，用于补齐新增指标与区块 3/4）
   const loadLegacy = useCallback(async (dateParam: string | null, mkt: MarketFilter) => {
@@ -206,56 +205,13 @@ export function DailyReview() {
 
   useEffect(() => {
     void loadLegacy(legacyRequestDay, market);
-  }, [legacyRequestDay, market, loadLegacy]);
-
-  // 加载同步状态（若运行中则每 3 秒轮询至结束）
-  const fetchSyncStatus = useCallback(async () => {
-    try {
-      const st = await backend.marketSyncStatus();
-      setSyncStatus(st);
-      return st;
-    } catch {
-      return null;
-    }
-  }, []);
-
-  useEffect(() => {
-    void fetchSyncStatus();
-  }, [fetchSyncStatus]);
-
-  useEffect(() => {
-    if (!syncStatus?.running) return;
-    const timer = window.setInterval(() => {
-      void fetchSyncStatus().then((st) => {
-        if (st && !st.running) {
-          setSyncMsg(st.last_error ? `同步结束（有告警）：${st.last_error}` : "同步完成，已刷新数据");
-          void loadLegacy(legacyRequestDay, market);
-        }
-      });
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [syncStatus?.running, fetchSyncStatus, loadLegacy, legacyRequestDay, market]);
-
-  const triggerSync = async () => {
-    if (syncTriggering || syncStatus?.running) return;
-    setSyncTriggering(true);
-    setSyncMsg(null);
-    try {
-      const res = await backend.triggerMarketSync("all");
-      setSyncStatus(res.status);
-      setSyncMsg(res.message);
-    } catch (e) {
-      setSyncMsg(e instanceof Error ? e.message : "同步触发失败");
-    } finally {
-      setSyncTriggering(false);
-    }
-  };
+  }, [legacyRequestDay, market, loadLegacy, sync.revision]);
 
   const handleSelectDate = useCallback(
     (nextDate: string | null) => {
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
-        if (nextDate && ISO_DAY.test(nextDate)) next.set("date", nextDate);
+        if (nextDate && validPickerDate(nextDate, undefined, shanghaiDay())) next.set("date", nextDate);
         else next.delete("date");
         return next;
       });
@@ -500,9 +456,9 @@ export function DailyReview() {
   const legMarketRow = useMemo(() => {
     if (!legacy || legacy.market_compare.length === 0) return null;
     if (market === "ALL") {
-      const hasUp = legacy.market_compare.some((r) => r.up_count != null);
-      const hasDown = legacy.market_compare.some((r) => r.down_count != null);
-      const hasComp = legacy.market_compare.some((r) => r.comparable_count != null);
+      const hasUp = legacy.market_compare.every((r) => r.up_count != null);
+      const hasDown = legacy.market_compare.every((r) => r.down_count != null);
+      const hasComp = legacy.market_compare.every((r) => r.comparable_count != null);
       const up = hasUp ? legacy.market_compare.reduce((s, r) => s + (r.up_count ?? 0), 0) : null;
       const down = hasDown ? legacy.market_compare.reduce((s, r) => s + (r.down_count ?? 0), 0) : null;
       const comp = hasComp ? legacy.market_compare.reduce((s, r) => s + (r.comparable_count ?? 0), 0) : null;
@@ -511,6 +467,8 @@ export function DailyReview() {
     const row = legacy.market_compare.find((r) => r.market === market);
     return row ? { up: row.up_count, down: row.down_count, upRatio: row.up_ratio_pct } : null;
   }, [legacy, market]);
+  const useLiveBreadth = !isHistorical && market === "ALL" && B?.up != null && B.down != null;
+  const useLiveTurnover = !isHistorical && market === "ALL" && T?.lastAmount != null;
 
   return (
     <div>
@@ -533,15 +491,8 @@ export function DailyReview() {
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </button>
-          <input
-            type="date"
-            aria-label="选择复盘交易日"
-            value={activeDay ?? ""}
-            min={nav?.min_date ?? undefined}
-            max={nav?.max_date ?? undefined}
-            onChange={(e) => handleSelectDate(e.target.value || null)}
-            className="bg-transparent px-1.5 py-0.5 font-mono text-xs text-foreground focus:outline-none"
-          />
+          <TradingDatePicker label="选择复盘交易日" value={selectedDate ?? activeDay ?? shanghaiDay()}
+            min={nav?.min_date ?? undefined} onChange={handleSelectDate} />
           <button
             type="button"
             disabled={!nav?.next_date || legacyLoading}
@@ -585,10 +536,13 @@ export function DailyReview() {
         <button
           type="button"
           onClick={() => {
-            if (!isHistorical) void loadPage(true);
+            if (!isHistorical) {
+              void loadPage(true);
+              void sync.start("market_close");
+            }
             void loadLegacy(legacyRequestDay, market);
           }}
-          disabled={reviewLoading || (!isHistorical && !dataReady) || legacyLoading}
+          disabled={reviewLoading || (!isHistorical && (fetchingRef.current || sync.busy)) || legacyLoading}
           className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
           title="不用缓存，重新取这一屏"
         >
@@ -599,38 +553,42 @@ export function DailyReview() {
         <div className="ml-auto flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           {syncStatus && (
             <span title={syncStatus.last_ok_at ? `上次成功同步：${syncStatus.last_ok_at}` : "尚未记录同步时间"}>
-              历史库最新 {syncStatus.db_latest_day ?? "—"}
-              {syncStatus.last_ok_at && ` · 同步于 ${syncStatus.last_ok_at.slice(5, 16).replace("T", " ")}`}
+              指数归档至 {syncStatus.db_latest_day ?? "—"}
+              {syncStatus.last_ok_at && ` · 同步于 ${new Date(syncStatus.last_ok_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`}
             </span>
           )}
           <button
             type="button"
-            onClick={triggerSync}
-            disabled={syncTriggering || syncStatus?.running}
+            onClick={() => void sync.start("all")}
+            disabled={sync.busy}
             className="inline-flex items-center gap-1 rounded-lg border border-border/60 px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
             title="触发历史数据库增量同步"
           >
-            <Database className={cn("h-3 w-3", (syncTriggering || syncStatus?.running) && "animate-pulse text-primary")} />
+            <Database className={cn("h-3 w-3", sync.busy && "animate-pulse text-primary")} />
             {syncStatus?.running ? "同步中…" : "手动同步"}
           </button>
         </div>
       </div>
 
-      {syncMsg && (
+      {sync.info && (
         <p role="status" className="mb-3 rounded-lg border border-border/60 bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground">
-          {syncMsg}
+          {sync.info}
         </p>
       )}
 
       {isHistorical && (
         <div className="mb-4 rounded-lg border border-primary/40 bg-primary/5 px-3 py-2 text-xs text-foreground">
           当前处于<strong>历史回看模式</strong>（展示交易日 <span className="font-mono font-semibold">{activeDay}</span>，市场口径：{MARKET_OPTIONS.find((m) => m.key === market)?.label}）。
-          历史库数据完整可用；无法回看历史的纯实时块已明确标注，绝不混入今日实时数据。
+          历史指标按归档覆盖展示。
           {legacy?.meta.gaps && legacy.meta.gaps.length > 0 && (
             <span className="ml-2 text-warning">说明：{legacy.meta.gaps.join("；")}</span>
           )}
         </div>
       )}
+
+      {!isHistorical && legacy?.meta.gaps.length ? <p role="status" className="mb-3 text-xs text-warning">
+        {legacy.meta.resolved_date} 归档说明 · {legacy.meta.gaps.join("；")}
+      </p> : null}
 
       {legacyErr && (
         <div className="mb-4 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
@@ -652,6 +610,7 @@ export function DailyReview() {
               业务日 <span className="font-medium text-foreground">{bizDay}</span>
               {ctx?.review_reason && <span className="ml-1 text-muted-foreground/70">（{ctx.review_reason}）</span>}
             </span>
+            {pageMeta.close_saved_at && <span>收盘快照 · 北京时间 {new Date(pageMeta.close_saved_at).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })} 保存</span>}
             {pageMeta.mixed_ages && <span className="text-warning">⚠️ 这一屏的数据来自不同业务日，跨日比较要当心</span>}
             {ctx?.realtime_matches_review_day === false && <span className="text-warning">涨跌分布、板块资金、成交额榜三个源只给当天：现在显示的是今天此刻的快照，和业务日不是同一天</span>}
           </div>
@@ -660,7 +619,8 @@ export function DailyReview() {
               {pageMeta.blocks.filter((b) => b.status === "failed" || b.status === "missing").map((b) => (
                 <span key={b.id}><span className="text-warning">缺</span> {b.title}（{blockWhy(b).slice(0, 40)}）</span>
               ))}
-              {pageMeta.blocks.filter((b) => b.status === "partial").map((b) => <span key={b.id}>{b.title} 只取到一部分</span>)}
+              {pageMeta.blocks.filter((b) => b.status === "partial").map((b) =>
+                <span key={b.id} className="break-words">{b.title} 只取到一部分（{blockWhy(b)}）</span>)}
               {pageMeta.blocks.filter((b) => b.via_fallback).map((b) => <span key={b.id}>{b.title} 换了备用来源</span>)}
             </div>
           )}
@@ -675,43 +635,35 @@ export function DailyReview() {
             k="涨跌面"
             title={BREADTH_RULE}
             v={
-              !isHistorical && B ? (
+              useLiveBreadth ? (
                 <><span className="text-danger">{B.up ?? "—"}</span> / <span className="text-success">{B.down ?? "—"}</span></>
               ) : legMarketRow ? (
                 <><span className="text-danger">{legMarketRow.up ?? "—"}</span> / <span className="text-success">{legMarketRow.down ?? "—"}</span></>
               ) : "—"
             }
             sub={
-              !isHistorical && B ? (
+              useLiveBreadth ? (
                 <>上涨占比 {shareText(B.upShare)}{B.label && <> · <span className="text-primary">{B.label}</span></>}{staleNote(pageMeta, "breadth", B.date) && " · 此刻快照"}</>
               ) : legMarketRow ? (
-                <>上涨占比 {legMarketRow.upRatio != null ? `${legMarketRow.upRatio.toFixed(1)}%` : "—"} · 历史库口径</>
+                <>上涨占比 {legMarketRow.upRatio != null ? `${legMarketRow.upRatio.toFixed(1)}%` : "—"} · {legacyDay} 归档</>
               ) : (ovDone && !legacyLoading ? "没取到" : "加载中")
             }
           />
 
           {/* 2. 成交额（补全较昨增减与 20 日均倍数） */}
           <Stat
-            k={`${isHistorical ? `${MARKET_OPTIONS.find((m) => m.key === market)?.label}成交额` : `两市成交额${T?.amountDate ? ` · ${T.amountDate.slice(5)}` : ""}${T?.partial ? " · 盘中累计" : ""}`}`}
-            v={
-              isHistorical
-                ? (legKpi?.turnover != null ? yiText(legKpi.turnover) : "—")
-                : (T?.lastAmount != null ? yiText(T.lastAmount) : legKpi?.turnover != null ? yiText(legKpi.turnover) : "—")
-            }
+            k={useLiveTurnover ? `两市成交额${T.amountDate ? ` · ${T.amountDate.slice(5)}` : ""}${T.partial ? " · 盘中累计" : ""}`
+              : `${MARKET_OPTIONS.find(m => m.key === market)?.label}成交额${legacyDay ? ` · ${legacyDay.slice(5)}` : ""}`}
+            v={useLiveTurnover ? yiText(T.lastAmount) : legKpi?.turnover != null ? yiText(legKpi.turnover) : "—"}
             sub={
-              isHistorical ? (
+              !useLiveTurnover ? (
                 legKpi?.turnover != null ? (
                   <>
                     较昨 <span className={pctColor(legKpi.turnover_chg)}>{signedYi(legKpi.turnover_chg)}</span>
                     {legKpi.turnover_ma20_ratio != null && <> · 20日均 <span className="font-mono">{legKpi.turnover_ma20_ratio.toFixed(2)}x</span></>}
                   </>
                 ) : (legacyLoading ? "加载中" : "没取到")
-              ) : T?.lastAmount == null ? (ovDone ? "没取到" : "加载中")
-                : T.partial ? <>还没收完 · 上一日 {yiText(T.prevAmount)} · 20日均 {yiText(T.ma20)}</>
-                : (legacy?.meta.resolved_date === T.amountDate && market === "ALL" && legKpi) ? <>
-                    较昨 <span className={pctColor(legKpi.turnover_chg)}>{signedYi(legKpi.turnover_chg)}</span>
-                    {legKpi.turnover_ma20_ratio != null ? <> · 20日均 {legKpi.turnover_ma20_ratio.toFixed(2)}x</> : <> · 比20日均 <span className={pctColor(T.vsMa20)}>{pctText(T.vsMa20, 1)}</span></>}
-                  </>
+              ) : T.partial ? <>还没收完 · 上一日 {yiText(T.prevAmount)} · 20日均 {yiText(T.ma20)}</>
                 : <>比 20 日均 <span className={pctColor(T.vsMa20)}>{pctText(T.vsMa20, 1)}</span> · 60 日均 <span className={pctColor(T.vsMa60)}>{pctText(T.vsMa60, 1)}</span></>
             }
           />
@@ -895,6 +847,7 @@ export function DailyReview() {
       <Section icon={LineChart} title="大盘多维走势图" hint="默认三联：指数K线/收盘 + 成交额(含20日均) + 上涨占比(50%基准)；支持按需叠加副图与周/月下钻">
         <MarketTrendChart
           selectedDate={activeDay}
+          revision={sync.revision}
           market={market}
           indexCode={trendIndex}
           onIndexChange={setTrendIndex}
@@ -943,8 +896,8 @@ export function DailyReview() {
           </>
         ) : !needConfig && !reviewErr && !reviewLoading ? (
           <p className="mt-3 text-sm text-muted-foreground">
-            快速复盘会把这一屏已经取到的客观数据（含风格差、个股中位数、行业等权、大单净流入、互联互通、当日事件、缺口与读法护栏）交给所选模型整理；
-            需要完整的多阶段流程，请进入<Link to="/research" className="text-primary hover:underline">个股研究</Link>。
+            快速复盘会把这一屏已经取到的客观数据、缺口与读法护栏交给所选模型整理，不会启动完整研究工具链。
+            多阶段研究见<Link to="/research" className="text-primary hover:underline">个股研究</Link>。
           </p>
         ) : null}
       </GlassCard>

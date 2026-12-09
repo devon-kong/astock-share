@@ -11,12 +11,13 @@ export async function marketTrends(ctx: ServiceContext,q: Record<string,string>,
   const requested_interval=choice(q.interval,["auto","day","week","month"] as const,"auto");
   const turnover_scope=choice(q.turnover_scope,["ALL_A","HS_A","EXCHANGE_TOTAL","EXCHANGE_A"] as const,"ALL_A");
   const from=dayParam(q.from), to=dayParam(q.to);
+  const range = choice(q.range, ["recent","all"] as const, "recent");
   if (from && to && from>to) throw new ServiceError("bad_request","起始日期不能晚于结束日期");
   const selected=new Set((q.overlays ?? "").split(",").map(s=>s.trim()));
   const d=new LegacyData(ctx);
   try {
     const days=d.days();
-    const fromDate=from ?? days[Math.max(0,days.length-250)] ?? "";
+    const fromDate=from ?? days[range === "all" ? 0 : Math.max(0,days.length-250)] ?? "";
     const end=days.filter(x=>!to || x<=to).at(-1) ?? "";
     const startIndex=days.findIndex(x=>x>=fromDate);
     const warm=days[Math.max(0,startIndex-105)] ?? "";
@@ -31,7 +32,8 @@ export async function marketTrends(ctx: ServiceContext,q: Record<string,string>,
         quotes=local.filter(r=>validDay(r[0])).map(([date,open,high,low,close,prev])=>({date:String(date),open:num(open),high:num(high),low:num(low),close:num(close),prev_close:num(prev)}));
         for (const [date,open,high,low,close] of live) if (validDay(date) && date>=liveFrom && date<=end) quotes.push({date,open:num(open),high:num(high),low:num(low),close:num(close),prev_close:null});
         quotes.sort((a,b)=>a.date.localeCompare(b.date));
-        date_bounds={min_date:quotes.length ? indexFrom[code as keyof typeof indexFrom] : null,max_date:quotes.at(-1)?.date ?? null};
+        const firstEligible = days.find(day => day >= indexFrom[code as keyof typeof indexFrom]);
+        date_bounds={min_date:quotes.length ? firstEligible ?? null : null,max_date:quotes.at(-1)?.date ?? null};
         if (liveFrom<=end && !live.length) d.gap(`${info.name}的注册行情源未补齐所选区间，保留可用的历史收盘`);
       }
     } else if (d.available) {

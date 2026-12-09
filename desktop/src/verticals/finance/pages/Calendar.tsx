@@ -1,3 +1,4 @@
+import { TradingDatePicker } from "@/components/ui/TradingDatePicker";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
@@ -328,13 +329,7 @@ export function Calendar() {
           </button>
 
           {pitEnabled && (
-            <input
-              type="date"
-              aria-label="回放时间点"
-              value={pitDay}
-              onChange={(e) => setPitDay(e.target.value)}
-              className="rounded-md border border-warning/60 bg-background px-2 py-1 font-mono text-xs text-foreground"
-            />
+            <TradingDatePicker label="回放时间点" value={pitDay} onChange={setPitDay} />
           )}
         </div>
       )}

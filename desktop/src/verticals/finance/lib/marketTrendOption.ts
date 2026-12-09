@@ -1,9 +1,15 @@
 import type * as echarts from "echarts/core";
+import { format } from "echarts/core";
 import type { ChartPalette } from "@/lib/backtestView";
 import type { MarketTrendsResponse, TrendBar, TrendEventMarker } from "./legacyTypes";
 
 export type TrendChartType = "kline" | "line";
 export type McapMode = "total" | "base100" | "corr60";
+
+function eventDetails(days: TrendEventMarker[]) {
+  return days.map(day => `<div style="margin-top:4px"><b>${format.encodeHTML(day.reaction_date)} · ${day.count} 条事件</b></div>`
+    + day.titles.map(title => `<div>· ${format.encodeHTML(title)}</div>`).join("")).join("");
+}
 
 export interface BuildTrendOptionInput {
   data: MarketTrendsResponse;
@@ -89,10 +95,12 @@ export function buildMarketTrendOption(input: BuildTrendOptionInput): { option: 
   let cursor = topPad;
   const lastPaneIdx = panes.length - 1;
 
-  const eventMap = new Map<string, TrendEventMarker>();
+  const eventMap = new Map<string, TrendEventMarker[]>();
   if (showEvents && data.overlays.events) {
     for (const ev of data.overlays.events) {
-      eventMap.set(ev.date, ev);
+      const group = eventMap.get(ev.date) ?? [];
+      group.push(ev);
+      eventMap.set(ev.date, group);
     }
   }
 
@@ -152,11 +160,14 @@ export function buildMarketTrendOption(input: BuildTrendOptionInput): { option: 
         ? bars
             .map((b, i) => {
               const ev = eventMap.get(b.date);
-              if (!ev || b.high == null) return null;
+              const point = b.high ?? b.close;
+              if (!ev || point == null) return null;
               return {
-                name: ev.titles[0] ?? "官方事件",
-                coord: [i, b.high],
-                value: ev.count,
+                name: "查看该周期事件",
+                eventBar: b.date,
+                coord: [i, point],
+                value: ev.reduce((count, day) => count + day.count, 0),
+                tooltip: { formatter: () => eventDetails(ev) },
                 symbol: "diamond",
                 symbolSize: 9,
                 itemStyle: { color: palette.primary },
@@ -494,6 +505,9 @@ export function buildMarketTrendOption(input: BuildTrendOptionInput): { option: 
     },
     tooltip: {
       trigger: "axis",
+      confine: true,
+      enterable: true,
+      extraCssText: "max-width:min(440px,80vw);max-height:50vh;overflow:auto;white-space:normal;overflow-wrap:anywhere",
       axisPointer: { type: "cross" },
       backgroundColor: palette.tooltipBg,
       borderColor: palette.axis,
@@ -520,9 +534,7 @@ export function buildMarketTrendOption(input: BuildTrendOptionInput): { option: 
           if (f) lines.push(`<div>大单净 ${fmtSignedYi(f.large)} · 全单净 ${fmtSignedYi(f.total)}</div>`);
         }
         const ev = eventMap.get(bar.date);
-        if (ev) {
-          lines.push(`<div style="margin-top:3px;border-top:1px solid rgba(128,128,128,.25);padding-top:2px">事件(${ev.count}): ${ev.titles.slice(0, 2).join("；")}</div>`);
-        }
+        if (ev) lines.push(eventDetails(ev));
         if (data.resolved_interval !== "day") {
           lines.push(`<div style="opacity:.7;margin-top:2px">点击该柱可下钻至区间日线</div>`);
         } else {

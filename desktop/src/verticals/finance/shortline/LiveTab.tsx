@@ -4,13 +4,16 @@
  * 3 分钟内涨跌 ≥ 1.5% 记急拉 / 急跌,碰到 / 离开涨停价记封板 / 开板,同一只同一类 5 分钟不重复。
  * 只列客观读数,不排序打分、不给买卖倾向。
  */
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { BarChart3, Building2, Layers, Radio, Wallet, Zap } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAiPage } from "../../../core/ai/pageContext";
 import { Section } from "./FactsPanels";
 import { finite, pctColor, signed, yi } from "./format";
 import { GapsAndSource } from "./ViewBits";
+import { CloseLadder, useCloseLadder } from "./WatchClose";
+import { ladderSummary } from "./BoardLadderPanel";
+import { shanghaiDay } from "@/components/ui/TradingDatePicker";
 import { useWatchPoll } from "./useWatchPoll";
 import type { AlertKind, LadderWatchRow, WatchAlert, WatchRow, WatchView } from "./watchTypes";
 
@@ -260,22 +263,35 @@ export function liveSummary(v: WatchView): string {
   return out.join("\n");
 }
 
-export function LiveTab() {
-  const { data, error, live } = useWatchPoll();
+export function LiveTab({ refreshNonce = 0 }: { refreshNonce?: number }) {
+  const { data, error, live, refresh } = useWatchPoll();
+  const seen = useRef(refreshNonce);
+  useEffect(() => {
+    if (seen.current !== refreshNonce) refresh();
+    seen.current = refreshNonce;
+  }, [refreshNonce, refresh]);
+  const now = new Date();
+  const hm = now.toLocaleTimeString("en-GB", { timeZone: "Asia/Shanghai", hour12: false });
+  const weekday = now.toLocaleDateString("en-US", { timeZone: "Asia/Shanghai", weekday: "short" });
+  const closeDay = data?.trading_day === false ? data.quote_day
+    : data ? (data.phase === "closed" ? data.date : null)
+    : (hm >= "15:00" && weekday !== "Sat" && weekday !== "Sun" ? shanghaiDay(now) : null);
+  const panel = useCloseLadder(closeDay, refreshNonce);
+  const close = closeDay ? <CloseLadder day={closeDay} panel={panel} /> : null;
   const [threshold, setThreshold] = useState(THRESHOLDS[0]!);
   const [scope, setScope] = useState<Scope>("all");
   const [ladderMin, setLadderMin] = useState<LadderFilter>(1);
   useAiPage(data ? {
     key: "watch:live",
     title: `盯盘 · 实时动态 ${data.date}`,
-    context: liveSummary(data),
+    context: [closeDay && panel.state === "done" && panel.result?.date === closeDay ? `${closeDay} 收盘：${ladderSummary(panel.result)}` : "", liveSummary(data)].filter(Boolean).join("\n"),
     suggestions: ["昨日涨停的票今天整体强不强", "这些异动集中在哪些题材", "自选里有没有跟着梯队走弱的"],
   } : null);
   if (!data) {
     if (!live) return <div className="glass p-6"><p role="status" className="text-sm text-muted-foreground">页面在后台,先不取行情;切回来就开始取。</p></div>;
     return error
-      ? <div className="glass p-6"><p role="status" className="text-sm text-muted-foreground">实时动态这次没取到:{error}。稍后自动重试。</p></div>
-      : <div className="glass flex min-h-[10rem] items-center justify-center p-6"><p role="status" className="text-sm text-muted-foreground">实时动态加载中…第一次要取名单和几百只票的行情,稍等几秒</p></div>;
+      ? <>{close}<div className="glass p-6"><p role="status" className="text-sm text-muted-foreground">实时动态这次没取到:{error}。稍后自动重试。</p></div></>
+      : <>{close}<div className="glass flex min-h-[10rem] items-center justify-center p-6"><p role="status" className="text-sm text-muted-foreground">实时动态加载中…第一次要取名单和几百只票的行情,稍等几秒</p></div></>;
   }
-  return <LiveView v={data} threshold={threshold} scope={scope} ladderMin={ladderMin} onThreshold={setThreshold} onScope={setScope} onLadderMin={setLadderMin} error={error} paused={!live} />;
+  return <div className="space-y-4">{close}<LiveView v={data} threshold={threshold} scope={scope} ladderMin={ladderMin} onThreshold={setThreshold} onScope={setScope} onLadderMin={setLadderMin} error={error} paused={!live} /></div>;
 }

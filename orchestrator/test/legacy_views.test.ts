@@ -126,8 +126,12 @@ test("real archive: contracts, units, PIT, overlays and read-only GETs", {skip:!
   assert.equal(auto.resolved_interval,"week");
   const wide=await marketTrends(ctx,{from:"2019-01-01",to:latest});
   assert.equal(wide.resolved_interval,"month");
+  const full=await marketTrends(ctx,{range:"all",to:latest});
+  assert.equal(full.resolved_interval,"month");
+  assert.ok(full.bars[0]!.start_date < wide.bars[0]!.start_date);
 
   const flow=await moneyFlow(ctx,{date:latest,horizon:"next_day"});
+  assert.equal(flow.latest_flow_date,latest);
   closeTo(flow.kpis.total_net,3007219519.61);
   // 两融披露可在收盘后补录：独立从原库核对最近一个三所完整披露日，而不固化某次同步的结果。
   const archive=new DatabaseSync(source.sqlite,{readOnly:true});

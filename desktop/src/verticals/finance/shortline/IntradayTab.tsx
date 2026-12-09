@@ -230,6 +230,7 @@ export function IntradayView({ r, onCapture, capturing, captureMsg }: { r: Intra
         )}
       </div>
       {captureMsg && <p role="status" className="text-[12px] text-muted-foreground">{captureMsg}</p>}
+      <p className="text-xs text-muted-foreground">竞价和分板位强弱跟踪上一交易日涨停股，各时点显示有效行情数 / 样本总数。涨停、炸板、跌停家数取自全市场对应的股票池。</p>
       <SlotStrip slots={r.slots} />
       <Auction snap={r.auction} reason={r.auction_reason} basisLabel={r.basis_labels.open} />
       <PathTable slots={r.slots} closed={closed} today={r.today} />

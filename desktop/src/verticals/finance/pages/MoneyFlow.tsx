@@ -1,9 +1,12 @@
+import { useMarketSync } from "@/hooks/useMarketSync";
+import { TradingDatePicker, shanghaiDay, validPickerDate } from "@/components/ui/TradingDatePicker";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   Activity, AlertCircle, ChevronLeft, ChevronRight, Coins, HelpCircle, Info, Link2, RefreshCw, ScatterChart,
 } from "lucide-react";
 import { backend } from "@/lib/backend";
+import { parseBoardFlow, readableBlockEnvelope, type BoardFlow } from "@/lib/marketReview";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { SegmentedToggle } from "@/components/ui/SegmentedToggle";
@@ -15,8 +18,6 @@ import { MoneyFlowSectorCard } from "@/components/legacy/MoneyFlowSectorCard";
 import { useAiPage } from "../../../core/ai/pageContext";
 import type { FlowHorizon, FlowSignal, MarketFilter, MoneyFlowResponse } from "@/lib/legacyTypes";
 import { cn } from "@/lib/utils";
-
-const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 const MARKET_OPTIONS: { key: MarketFilter; label: string }[] = [
   { key: "ALL", label: "全市场" },
@@ -43,11 +44,32 @@ const signedYi = (yuan: number | null | undefined, digits = 2): string => {
   return `${yuan > 0 ? "+" : ""}${fmtYi(yuan, digits)}`;
 };
 
+function CloseIndustryFlow({ day }: { day: string }) {
+  const [flow, setFlow] = useState<BoardFlow | null>(null);
+  useEffect(() => {
+    const ac = new AbortController();
+    backend.closeIndustryFlow(day, ac.signal).then(block => {
+      const rows = parseBoardFlow(readableBlockEnvelope(block));
+      if (!ac.signal.aborted && rows?.date === day) setFlow(rows);
+    }).catch(() => {});
+    return () => ac.abort();
+  }, [day]);
+  if (!flow?.rows.some(r => r.net != null)) return null;
+  const inflows = flow.rows.filter(r => r.net != null && r.net > 0).slice(0, 3);
+  const outflows = flow.rows.filter(r => r.net != null && r.net < 0).reverse().slice(0, 3);
+  const list = (rows: BoardFlow["rows"]) => rows.map(r => `${r.name} ${signedYi(r.net)}`).join("、") || "无";
+  return <GlassCard className="space-y-1 text-xs">
+    <h3 className="text-sm font-semibold">当日行业资金 · {flow.date}</h3>
+    <p className="text-muted-foreground">每日复盘收盘快照 · {flow.source}行业分类 · {flow.source === "新浪" ? "净额为行业流入减流出" : "主力净额"}。逐股四档资金单独归档。</p>
+    <p>净流入居前　{list(inflows)}</p><p>净流出居前　{list(outflows)}</p>
+  </GlassCard>;
+}
+
 export function MoneyFlow() {
   const palette = usePalette();
   const [searchParams, setSearchParams] = useSearchParams();
   const urlDateRaw = searchParams.get("date");
-  const selectedDate = urlDateRaw && ISO_DAY.test(urlDateRaw) ? urlDateRaw : null;
+  const selectedDate = urlDateRaw && validPickerDate(urlDateRaw, undefined, shanghaiDay()) ? urlDateRaw : null;
 
   const [market, setMarket] = useState<MarketFilter>("ALL");
   const [showTips, setShowTips] = useState(true);
@@ -57,7 +79,9 @@ export function MoneyFlow() {
   const [signal, setSignal] = useState<FlowSignal>("net");
   const [horizon, setHorizon] = useState<FlowHorizon>("same_day");
 
-  const [data, setData] = useState<MoneyFlowResponse | null>(null);
+  const sync = useMarketSync();
+  const [response, setData] = useState<MoneyFlowResponse | null>(null);
+  const data = response?.meta.requested_date === selectedDate && response.market === market ? response : null;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seqRef = useRef(0);
@@ -86,13 +110,13 @@ export function MoneyFlow() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, sync.revision]);
 
   const handleSelectDate = useCallback(
     (nextDate: string | null) => {
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
-        if (nextDate && ISO_DAY.test(nextDate)) next.set("date", nextDate);
+        if (nextDate && validPickerDate(nextDate, undefined, shanghaiDay())) next.set("date", nextDate);
         else next.delete("date");
         return next;
       });
@@ -123,7 +147,9 @@ export function MoneyFlow() {
       `【资金流向 · ${activeDay ?? ""} · 口径 ${market}】`,
       `客观摘要：${data.plain_summary.headline}`,
       ...data.plain_summary.bullets.map((b) => `- ${b}`),
-      `核心KPI：大单净流入 ${signedYi(k.large_net)}（占成交额 ${k.large_ratio_pct?.toFixed(2) ?? "—"}%，连续 ${k.streak_days} 日）；全单净流入 ${signedYi(k.total_net)}；融资净买入 ${signedYi(k.margin_net)}（披露日 ${k.margin_date ?? "—"}）；${k.index_name} ${pctText(k.index_pct)}。`,
+      k.large_net == null ? `当日四档资金尚无可核验的净额，最近归档 ${data.latest_flow_date ?? "缺失"}。` :
+        `大单净流入 ${signedYi(k.large_net)}，占成交额 ${k.large_ratio_pct?.toFixed(2) ?? "—"}%，连续同向 ${Math.abs(k.streak_days)} 日。全单净流入 ${signedYi(k.total_net)}。`,
+      `融资净买入 ${signedYi(k.margin_net)}（披露日 ${k.margin_date ?? "—"}），${k.index_name} ${pctText(k.index_pct)}。`,
       topIn ? `行业大单净流入前5：${topIn}` : "",
       topOut ? `行业大单净流出前5：${topOut}` : "",
       `相关性(${data.correlation.signal}/${data.correlation.horizon})：${data.correlation.benchmarks.map((b) => `${b.name} r=${b.pearson_r?.toFixed(3) ?? "—"}(n=${b.n})`).join("；")}`,
@@ -359,15 +385,8 @@ export function MoneyFlow() {
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </button>
-          <input
-            type="date"
-            aria-label="选择资金流向交易日"
-            value={activeDay ?? ""}
-            min={nav?.min_date ?? undefined}
-            max={nav?.max_date ?? undefined}
-            onChange={(e) => handleSelectDate(e.target.value || null)}
-            className="bg-transparent px-1.5 py-0.5 font-mono text-xs text-foreground focus:outline-none"
-          />
+          <TradingDatePicker label="选择资金流向交易日" value={selectedDate ?? activeDay ?? shanghaiDay()}
+            min={nav?.min_date ?? undefined} onChange={handleSelectDate} />
           <button
             type="button"
             disabled={!nav?.next_date || loading}
@@ -406,13 +425,25 @@ export function MoneyFlow() {
 
         <button
           type="button"
-          onClick={() => void load()}
-          disabled={loading}
+          onClick={() => {
+            void load();
+            if (!selectedDate || selectedDate === shanghaiDay()) void sync.start("market_close");
+          }}
+          disabled={loading || sync.busy}
           className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
         >
           <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} /> 刷新
         </button>
       </div>
+
+      {sync.info && <p role="status" className="text-xs text-muted-foreground">{sync.info}</p>}
+      {data?.meta.resolved_date && <p className="text-xs text-muted-foreground">
+        收盘交易日 {data.meta.resolved_date} · 四档资金最近归档 {data.latest_flow_date ?? "尚无记录"} · 融资最近披露 {data.kpis.margin_date ?? "尚无记录"}
+        {data.latest_flow_date && data.latest_flow_date < data.meta.resolved_date &&
+          <button type="button" className="ml-2 text-primary underline" onClick={() => handleSelectDate(data.latest_flow_date!)}>查看最近资金归档</button>}
+      </p>}
+      {market === "ALL" && data?.meta.resolved_date === shanghaiDay() && data.kpis.large_net == null &&
+        <CloseIndustryFlow key={data.meta.resolved_date} day={data.meta.resolved_date} />}
 
       {error && (
         <div role="alert" className="flex items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -476,7 +507,7 @@ export function MoneyFlow() {
                 </p>
                 <p className="mt-0.5 text-[11px] text-muted-foreground">
                   占成交额 {data.kpis.large_ratio_pct != null ? `${data.kpis.large_ratio_pct.toFixed(2)}%` : "—"} ·{" "}
-                  {data.kpis.streak_days > 0
+                  {data.kpis.large_net == null ? "当日资金尚未归档" : data.kpis.streak_days > 0
                     ? `连续净流入 ${data.kpis.streak_days} 日`
                     : data.kpis.streak_days < 0
                       ? `连续净流出 ${Math.abs(data.kpis.streak_days)} 日`

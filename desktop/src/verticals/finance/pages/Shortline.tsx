@@ -1,6 +1,7 @@
+import { TradingDatePicker, shanghaiDay } from "@/components/ui/TradingDatePicker";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { CalendarDays, CalendarRange, ClipboardCheck, Flame, History, NotebookPen, RefreshCw, RotateCcw, Shuffle, Sigma, Sparkles } from "lucide-react";
+import { CalendarRange, ClipboardCheck, Flame, History, NotebookPen, RefreshCw, RotateCcw, Shuffle, Sigma, Sparkles } from "lucide-react";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { PageTabs, type PageTab } from "@/components/ui/PageTabs";
 import { Disclaimer } from "@/components/ui/Disclaimer";
@@ -139,13 +140,7 @@ export function Shortline() {
         subtitle={`${day ? `${day} · ` : ""}短线情绪在什么温度:昨天涨停的今天赚不赚钱、晋级顺不顺、钱亏在哪个板位、钱在哪些题材`}
         actions={
           <>
-            <label className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs text-muted-foreground">
-              <CalendarDays className="h-3.5 w-3.5" />
-              <span className="sr-only">复盘日</span>
-              <input type="date" aria-label="复盘日" value={date ?? day ?? ""} max={defaultDay ?? undefined}
-                onChange={(ev) => setDate(ev.target.value || null)}
-                className="bg-transparent text-foreground outline-none [color-scheme:dark]" />
-            </label>
+            <TradingDatePicker label="复盘日" value={date ?? day ?? shanghaiDay()} max={defaultDay ?? undefined} onChange={setDate} />
             {date && (
               <button type="button" onClick={() => setDate(null)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground"

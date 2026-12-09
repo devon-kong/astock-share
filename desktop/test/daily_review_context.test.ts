@@ -33,7 +33,7 @@ test("全球指数失败进入可见状态与 AI 摘要，不静默消失", asyn
     Error, String, Promise,
     fetchingRef, reviewLoading: false, mode: "live",
     api: { globalIndices: async () => { throw new Error("全球指数未接入"); } },
-    backend: { page: (_q: string, opts: unknown) => { requests++; pageOpts.push(opts); return pagePromise; } },
+    backend: { reviewDashboard: (opts: unknown) => { requests++; pageOpts.push(opts); return pagePromise; } },
     setGlobalIdx: noop,
     setGlobalDone: (v: boolean) => { globalDone = v; }, setGlobalErr: (v: string | null) => { globalErr = v; },
     setPageErr: noop, setPageMeta: (v: unknown) => { pageMeta = v; }, setOvDone: noop,

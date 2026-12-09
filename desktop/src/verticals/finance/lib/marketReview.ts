@@ -25,7 +25,10 @@ export function blockOf(page: PageResult | null, id: ReviewBlockId): PageBlock |
 
 /** 块的信封;块没取到(failed / missing)或信封不成形时给 undefined —— 失败信封里的证据不拿来用 */
 export function blockEnv(page: PageResult | null, id: ReviewBlockId): Envelope | undefined {
-  const b = blockOf(page, id);
+  return readableBlockEnvelope(blockOf(page, id));
+}
+
+export function readableBlockEnvelope(b: PageBlock | null | undefined): Envelope | undefined {
   if (!b || b.status === "failed" || b.status === "missing") return undefined;
   const env = b.envelope as unknown as Envelope;
   return Array.isArray(env?.evidence) ? env : undefined;

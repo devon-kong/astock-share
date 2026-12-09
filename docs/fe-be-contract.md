@@ -40,6 +40,8 @@
 ### `GET /view/market_sync`
 返回历史库可用性、各表覆盖范围与增量同步任务状态。
 
+页面轮询使用 `?coverage=0`，此时 `coverage` 为空数组，可省去大表覆盖统计。省略参数时返回完整覆盖统计。最新视图的刷新通过 `POST /view/market_sync` 启动 `market_close`；选定历史日时仅重读该日。同步分项完成后，页面重读已发布的归档。
+
 ```ts
 export type SyncScope = "market_close" | "post_disclosure" | "all";
 
@@ -279,12 +281,17 @@ export interface DailyReviewLegacyResponse {
 
 ## 3. 视图 3：`market_trends`（M2）
 
+每日复盘另用 `POST /view/review_dashboard` 加载页面数据包，请求体含 `action: "load"`、可选的 `mode: "live"` 和 `refresh: true`。交易日北京时间 15:35 之后可复用同日收盘快照，此时响应额外返回 `close_saved_at`。盘中沿用当期取数，显式刷新重新请求。15:40 的收盘摘要复用同一份取数结果，在本机只保留最近一个收盘数据包。历史交易日的查询由 `daily_review_legacy` 处理。
+
+资金页可通过 `GET /view/review_dashboard?date=YYYY-MM-DD` 读取当天收盘包里的行业资金块。所有证据日期必须与请求一致，否则返回 `null`。行业净额按提供方口径单独展示，四档净额和历史行业序列仍从 SQLite 读取。
+
 ### `GET /view/market_trends`
 Query Params:
 - `index`: `"399317" | "000001.SH" | "399001.SZ" | "399106.SZ" | "899050.BJ" | "000300" | "000905" | "000852" | "399006" | "000688"`（默认 `"399317"`）
 - `market`: `"ALL" | "SSE" | "SZSE" | "BSE"`（默认 `"ALL"`，控制上涨占比、市值、资金流口径）
 - `interval`: `"auto" | "day" | "week" | "month"`（默认 `"auto"`：日线超过 260 根切周线，超过 1200 根切月线）
 - `from`: `YYYY-MM-DD`（可选）
+- `range=all` 读取归档交易日历覆盖的完整区间；未给 `from` 或 `range` 时默认最近 250 个交易日。各指数的可用起点取决于自己的记录。周线和月线的同一根 K 线可含多个反应日，每个反应日保留所有事件标题。
 - `to`: `YYYY-MM-DD`（可选）
 - `turnover_scope`: `"ALL_A" | "HS_A" | "EXCHANGE_TOTAL" | "EXCHANGE_A"`（默认 `"ALL_A"`）
 - `overlays`: 逗号分隔，如 `"connect,flow,mcap,events"`（可选，默认空）
@@ -435,6 +442,7 @@ export interface IndustryDrilldown {
 }
 
 export interface MoneyFlowResponse {
+  latest_flow_date: string | null; // 当前市场口径下，截至所选交易日最近一次有四档大单净额的日期
   meta: LegacyMeta;
   market: MarketFilter;
   calendar_nav: {

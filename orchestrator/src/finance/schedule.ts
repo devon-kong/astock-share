@@ -11,6 +11,7 @@ import type { GateResult, JobContext, JobResult, NotifyMessage, ScheduleDef } fr
 import { fetchEndpoint, ledgerList, pageQuery, type PageResult } from "../service.ts";
 import { calendarFromEnvelope } from "./session.ts";
 import { verdictDue } from "./verdicts.ts";
+import { saveReviewClose } from "./review_snapshot.ts";
 
 export const SCHEDULE_TZ = "Asia/Shanghai";
 
@@ -147,6 +148,7 @@ async function closeDigest(j: JobContext): Promise<JobResult> {
     fetchEndpoint(j.ctx, { endpoint: "tx_quotes_batch", consistency: { mode: "fresh" }, signal: j.signal }).then((r) => r.envelope).catch(() => undefined),
   ]);
   if (page.blocks.every((b) => b.status === "missing" || b.status === "failed") && !idx) throw new Error("复盘数据和指数都没取到");
+  saveReviewClose(j.ctx, page);
   return { messages: [closeDigestMessage(page, idx, j.day)] };
 }
 

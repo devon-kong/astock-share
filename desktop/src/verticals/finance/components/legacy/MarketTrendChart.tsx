@@ -45,6 +45,7 @@ function shiftDays(isoDate: string, days: number): string {
 }
 
 interface Props {
+  revision?: number;
   selectedDate: string | null;
   market: MarketFilter;
   indexCode: string;
@@ -54,7 +55,7 @@ interface Props {
 
 const MAX_HISTORY = 30;
 
-export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChange, onSelectDate }: Props) {
+export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChange, onSelectDate, revision }: Props) {
   const palette = usePalette();
   const [chartType, setChartType] = useState<TrendChartType>("kline");
   const [interval, setInterval] = useState<TrendInterval>("auto");
@@ -69,6 +70,7 @@ export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChang
   const [showMcap, setShowMcap] = useState(false);
   const [mcapMode, setMcapMode] = useState<McapMode>("total");
   const [showEvents, setShowEvents] = useState(false);
+  const [eventBar, setEventBar] = useState<string | null>(null);
 
   const [data, setData] = useState<MarketTrendsResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -101,12 +103,14 @@ export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChang
     const ac = new AbortController();
     setLoading(true);
     setError(null);
+    setEventBar(null);
     backend
       .marketTrends(
         {
           index: indexCode,
           market,
           interval,
+          range: rangeKey === "all" ? "all" : undefined,
           from: reqFrom,
           to: reqTo,
           turnover_scope: turnoverScope,
@@ -125,7 +129,7 @@ export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChang
         if (my === seqRef.current) setLoading(false);
       });
     return () => ac.abort();
-  }, [indexCode, market, interval, reqFrom, reqTo, turnoverScope, overlays]);
+  }, [indexCode, market, interval, reqFrom, reqTo, rangeKey, turnoverScope, overlays, revision]);
 
   const pushHistory = useCallback(() => {
     setHistory((prev) => {
@@ -163,7 +167,11 @@ export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChang
 
   const handleChartClick = useCallback(
     (params: unknown) => {
-      const p = params as { dataIndex?: number } | null;
+      const p = params as { componentType?: string; data?: { eventBar?: string }; dataIndex?: number } | null;
+      if (p?.componentType === "markPoint" && p.data?.eventBar) {
+        setEventBar(p.data.eventBar);
+        return;
+      }
       if (!data || typeof p?.dataIndex !== "number") return;
       const bar = data.bars[p.dataIndex];
       if (!bar) return;
@@ -327,6 +335,12 @@ export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChang
         <button type="button" onClick={() => setShowEvents((v) => !v)} className={pillBtn(showEvents)}>
           事件标记
         </button>
+        {showEvents && !!data?.overlays.events?.length && <select aria-label="查看周期事件"
+          className="max-w-full rounded border border-border bg-background p-1" value={eventBar ?? ""}
+          onChange={e => setEventBar(e.target.value || null)}>
+          <option value="">查看周期事件</option>
+          {[...new Set(data.overlays.events.map(ev => ev.date))].reverse().map(date => <option key={date}>{date}</option>)}
+        </select>}
       </div>
 
       {/* 图表本体 */}
@@ -341,11 +355,21 @@ export function MarketTrendChart({ selectedDate, market, indexCode, onIndexChang
       ) : (
         <EChart option={built.option} height={built.height} onClick={handleChartClick} />
       )}
+      {showEvents && eventBar && <section aria-label="所选周期事件" className="rounded-lg border border-border/60 p-3 text-xs">
+        <div className="mb-2 flex items-center justify-between"><strong>{eventBar} 所在周期的事件</strong>
+          <button type="button" onClick={() => setEventBar(null)}>收起</button>
+        </div>
+        {data?.overlays.events?.filter(ev => ev.date === eventBar).map(ev => <div key={ev.reaction_date} className="mb-2">
+          <p className="text-muted-foreground">{ev.reaction_date} · {ev.categories.join("、")} · {ev.count} 条</p>
+          <ul className="list-disc space-y-1 pl-5">{ev.titles.map((title, i) => <li key={i} className="break-words">{title}</li>)}</ul>
+        </div>)}
+      </section>}
 
       {/* 底部提示与缺口 */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
         <span>
           交互提示：普通滚轮滚页，按住 <kbd className="rounded border border-border px-1">Ctrl</kbd>+滚轮缩放，拖拽平移；
+          {showEvents && "点击菱形可查看该周期的完整事件。"}
           {data?.resolved_interval === "day"
             ? "点击日线柱可切换复盘日期。"
             : "当前为周/月线，点击柱子自动下钻至该区间日线。"}

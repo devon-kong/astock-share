@@ -113,7 +113,7 @@ function LevelRow({ lv, prevAvailable }: { lv: LadderLevel; prevAvailable: boole
   );
 }
 
-export function BoardLadderPanel({ r }: { r: BoardLadderResult }) {
+export function BoardLadderPanel({ r, title = "连板天梯" }: { r: BoardLadderResult; title?: string }) {
   const lad = r.ladder ?? { available: false };
   const levels = safeArray<LadderLevel>(lad.levels);
   const prevOk = lad.prev_available !== false;
@@ -121,7 +121,7 @@ export function BoardLadderPanel({ r }: { r: BoardLadderResult }) {
     <div className="glass p-4">
       <div className="mb-1 flex flex-wrap items-center gap-2">
         <Layers className="h-4 w-4 text-primary" />
-        <h3 className="text-sm font-semibold">连板天梯</h3>
+        <h3 className="text-sm font-semibold">{title}</h3>
         <Caliber text={CALIBER} />
         {lad.available && (
           <span className="text-xs text-muted-foreground">

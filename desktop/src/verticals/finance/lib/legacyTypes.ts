@@ -383,6 +383,7 @@ export interface IndustryDrilldown {
 }
 
 export interface MoneyFlowResponse {
+  latest_flow_date: string | null;
   meta: LegacyMeta;
   market: MarketFilter;
   calendar_nav: {

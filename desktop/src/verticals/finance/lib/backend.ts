@@ -406,7 +406,11 @@ export const backend = {
     return call<CalendarResult>(`/view/calendar${qs ? `?${qs}` : ""}`);
   },
   /** M1: 历史库状态与增量同步 */
-  marketSyncStatus: (signal?: AbortSignal) => call<MarketSyncStatus>("/view/market_sync", { signal }),
+  reviewDashboard: (params: { refresh?: boolean; mode?: "live" }) =>
+    call<PageResult>("/view/review_dashboard", { method: "POST", body: JSON.stringify({ action: "load", ...params }) }),
+  closeIndustryFlow: (day: string, signal: AbortSignal) =>
+    call<PageBlock | null>(`/view/review_dashboard?date=${encodeURIComponent(day)}`, { signal }),
+  marketSyncStatus: (signal?: AbortSignal) => call<MarketSyncStatus>("/view/market_sync?coverage=0", { signal }),
   triggerMarketSync: (scope: SyncScope = "all") =>
     call<MarketSyncTriggerResult>("/view/market_sync", { method: "POST", body: JSON.stringify({ scope }) }),
   /** M2: 每日复盘历史与全维度视图 */
@@ -422,6 +426,7 @@ export const backend = {
     index?: string;
     market?: MarketFilter;
     interval?: TrendInterval;
+    range?: "all";
     from?: string;
     to?: string;
     turnover_scope?: TurnoverScope;
@@ -431,6 +436,7 @@ export const backend = {
     if (params.index) q.set("index", params.index);
     if (params.market) q.set("market", params.market);
     if (params.interval) q.set("interval", params.interval);
+    if (params.range) q.set("range", params.range);
     if (params.from) q.set("from", params.from);
     if (params.to) q.set("to", params.to);
     if (params.turnover_scope) q.set("turnover_scope", params.turnover_scope);
@@ -511,6 +517,8 @@ export const backend = {
    */
   shortlineWatchPoll: <T>(signal?: AbortSignal) =>
     call<T>("/view/shortline_watch", { method: "POST", signal, body: JSON.stringify({ action: "poll" }) }),
+  shortlineWatchAlerts: (date: string, signal?: AbortSignal) =>
+    call<{ date: string; alerts: import("../shortline/watchTypes").WatchAlert[] }>(`/view/shortline_watch?date=${encodeURIComponent(date)}`, { signal }),
   /** 盯盘 · 竞价与盘中路径:某天的时点快照、09:25 竞价、昨晚验证条件的盘中读数(不给日期 = 今天) */
   shortlineIntraday: <T>(date: string | null, signal?: AbortSignal) =>
     call<T>(`/view/shortline_intraday${date ? `?date=${encodeURIComponent(date)}` : ""}`, { signal }),
@@ -887,6 +895,7 @@ export interface PageContext {
 }
 
 export interface PageResult {
+  close_saved_at?: string;
   query: string;
   title: string;
   intent: string;
