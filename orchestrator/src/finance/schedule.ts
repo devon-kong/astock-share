@@ -297,6 +297,9 @@ async function watchChanges(j: JobContext): Promise<JobResult> {
   };
 }
 
+// Writer batches have per-process limits (up to 26 minutes for disclosures).
+const legacySyncLane = { lane:"legacy_sync", timeoutMs:45 * 60_000 };
+
 export const FINANCE_SCHEDULE: ScheduleDef = {
   timeZone: SCHEDULE_TZ,
   gateNote: "按北京时间,只在 A 股交易日运行(周末、节假日不跑);交易日历取不到时当天不运行,并在收件箱说明。",
@@ -305,6 +308,18 @@ export const FINANCE_SCHEDULE: ScheduleDef = {
   // 动态导入:intraday.ts 反过来要用本文件的 pool / rowsOf,静态互相导入容易在加载顺序上出事
   beat: async (b) => (await import("./shortline/intraday.ts")).intradayBeat(b),
   jobs: [
+    { id: "legacy_sync_disclosure_am", label: "历史库盘前披露同步", at: "08:30", defaultEnabled: true,
+      description: "补齐已披露的融资、互联互通、官方大事及解禁；不推送。",
+      background: legacySyncLane,
+      run: async (j) => (await import("./legacy/sync.ts")).legacySyncJob(j,"post_disclosure") },
+    { id: "legacy_sync_close", label: "历史库收盘同步", at: "16:00", defaultEnabled: true,
+      description: "归档交易所指数、成交、市值、市场宽度和资金流；不推送。",
+      background: legacySyncLane,
+      run: async (j) => (await import("./legacy/sync.ts")).legacySyncJob(j,"market_close") },
+    { id: "legacy_sync_disclosure_pm", label: "历史库盘后披露同步", at: "18:30", defaultEnabled: true,
+      description: "补齐已披露的融资、互联互通、官方大事及解禁；不推送。",
+      background: legacySyncLane,
+      run: async (j) => (await import("./legacy/sync.ts")).legacySyncJob(j,"post_disclosure") },
     {
       id: "shortline_premarket", label: "盘前提醒", at: "09:05", defaultEnabled: true,
       description: "集合竞价前:隔夜美股三大指数、A50 期指和美元兑人民币;前一交易日连板股(2 板及以上)的新公告标题、今天是否停牌、按交易所规则推算离严重异常波动较近的;今天申购和上市的新股。只列事实;设在上午、拖到 11:30 以后才补跑的不发。",

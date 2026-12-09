@@ -1,0 +1,223 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { spawn } from "node:child_process";
+import { repoRootFromHere, ServiceError, type ServiceContext } from "../../service.ts";
+import { readSyncState, syncStore } from "./sync_lock.ts";
+
+export type Row = Record<string, SQLOutputValue>;
+export type JsonObject = Record<string, unknown>;
+export const obj = (v: unknown): JsonObject => v && typeof v === "object" && !Array.isArray(v) ? v as JsonObject : {};
+export const text = (v: unknown): string | null => typeof v === "string" && v.trim() ? v : null;
+export const num = (v: unknown): number | null => typeof v === "number" && Number.isFinite(v) ? v : null;
+export const yuan = (v: unknown) => num(v) === null ? null : Number(v) / 100;
+export const sum = (a: (number | null)[]): number | null => a.length && a.every(v => v !== null) ? (a as number[]).reduce((s,v) => s + v, 0) : null;
+export const mean = (a: (number | null)[]) => div(sum(a), a.length);
+export const div = (a: number | null, b: number | null) => a !== null && b !== null && b !== 0 ? a / b : null;
+export const diff = (a: number | null, b: number | null) => a !== null && b !== null ? a - b : null;
+export const pct = (a: number | null, b: number | null) => { const v = div(a,b); return v === null ? null : 100*v; };
+export const change = (a: number | null, b: number | null) => pct(diff(a,b), b);
+const chinaDateFormat = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" });
+export const chinaDay = (d = new Date()) => chinaDateFormat.format(d);
+export const shiftDay = (day: string, n: number) => new Date(Date.parse(day + "T00:00:00Z") + n * 86_400_000).toISOString().slice(0,10);
+export function validDay(s: unknown): s is string {
+  return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && Number.isFinite(Date.parse(s)) && new Date(s).toISOString().slice(0,10) === s;
+}
+export function dayParam(v?: string): string | null {
+  if (!v) return null;
+  if (!validDay(v)) throw new ServiceError("bad_request", "日期须为有效的 YYYY-MM-DD");
+  return v;
+}
+export function choice<T extends string>(v: string | undefined, values: readonly T[], fallback: T): T {
+  if (!v) return fallback;
+  if (!values.includes(v as T)) throw new ServiceError("bad_request", `不支持的参数，允许值：${values.join("、")}`);
+  return v as T;
+}
+export function legacyRoot(repoRoot = repoRootFromHere(), env = process.env): string {
+  return env.VRA_LEGACY_STOCK_ROOT?.trim() ? path.resolve(env.VRA_LEGACY_STOCK_ROOT.trim()) : path.resolve(repoRoot, "..");
+}
+export function legacyPaths(repoRoot?: string) {
+  const root = legacyRoot(repoRoot);
+  const data = path.join(root, "data");
+  return { root, sqlite: path.join(data,"market.sqlite"), unlocks: path.join(data,"calendar-unlocks.json"), coverage: path.join(data,"event-source-coverage.json"), structure: path.join(data,"raw/daily-structure"), duckdb: path.join(data,"raw/breadth/ashare_pit.duckdb"), python: path.join(root,".venv/bin/python") };
+}
+export function accessible(p: string, directory = false, mode = fs.constants.R_OK): boolean {
+  try { fs.accessSync(p,mode); const st = fs.statSync(p); return directory ? st.isDirectory() : st.isFile(); } catch { return false; }
+}
+
+const cache = new Map<string, { until: number; value: unknown }>();
+export function invalidateLegacyCache(): void { cache.clear(); }
+export function cached<T>(key: string, fn: () => T, ttl = 25_000): T {
+  const have = cache.get(key);
+  if (have && have.until > Date.now()) return have.value as T;
+  const value = fn();
+  if (cache.size >= 240) cache.delete(cache.keys().next().value!);
+  cache.set(key,{ until: Date.now() + ttl, value });
+  return value;
+}
+// Cache completed reads only: one disconnected HTTP client must not cancel another client's subprocess.
+export async function cachedRead<T>(key:string,fn:()=>Promise<T>,signal?:AbortSignal,ttl=25_000):Promise<T> {
+  signal?.throwIfAborted();
+  const have=cache.get(key);
+  if(have && have.until>Date.now()) return have.value as T;
+  const value=await fn();
+  signal?.throwIfAborted();
+  return cached(key,()=>value,ttl);
+}
+export function readJson(file: string): unknown {
+  return cached(`json:${file}`, () => JSON.parse(fs.readFileSync(file,"utf8")) as unknown);
+}
+
+export interface LegacyMeta {
+  available: boolean;
+  db_latest_day: string | null;
+  requested_date: string | null;
+  resolved_date: string | null;
+  is_historical: boolean;
+  sync_last_ok_at: string | null;
+  gaps: string[];
+}
+export class LegacyData {
+  readonly paths;
+  readonly syncFile: string | null;
+  readonly gaps: string[] = [];
+  readonly sqliteExists: boolean;
+  readonly pythonExists: boolean;
+  readonly unlocksExists: boolean;
+  private db: DatabaseSync | null = null;
+  readonly ctx: ServiceContext;
+  constructor(ctx: ServiceContext) {
+    this.ctx = ctx;
+    this.paths = legacyPaths(ctx.repoRoot);
+    this.syncFile = syncStore(this.paths.sqlite);
+    this.sqliteExists = accessible(this.paths.sqlite);
+    this.pythonExists = accessible(this.paths.python, false, fs.constants.X_OK);
+    this.unlocksExists = accessible(this.paths.unlocks);
+    if (!this.sqliteExists) this.gap("缺少可读的 data/market.sqlite");
+    else {
+      try {
+        this.db = new DatabaseSync(this.paths.sqlite,{ readOnly: true });
+        this.db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=300");
+        this.db.prepare("SELECT name FROM sqlite_schema LIMIT 1").get();
+      } catch { this.close(); this.gap("历史 SQLite 无法读取"); }
+    }
+    if (!this.unlocksExists) this.gap("缺少 data/calendar-unlocks.json");
+    if (!accessible(this.paths.coverage)) this.gap("缺少 data/event-source-coverage.json");
+    if (!accessible(this.paths.structure,true)) this.gap("缺少 data/raw/daily-structure/");
+    if (!this.pythonExists) this.gap("缺少可执行的旧版 .venv/bin/python");
+  }
+  gap(s: string) { if (!this.gaps.includes(s)) this.gaps.push(s); }
+  close() { this.db?.close(); this.db = null; }
+  get available() { return this.db !== null; }
+  all(sql: string, args: SQLInputValue[] = [], label = "历史 SQLite 查询", ttl = 25_000): Row[] {
+    const db = this.db;
+    if (!db) return [];
+    // ONLY fixed application SQL; user arguments must be bound, never interpolated.
+    try {
+      const run = () => db.prepare(sql).all(...args);
+      return ttl ? cached(`${this.paths.sqlite}\0${sql}\0${JSON.stringify(args)}`,run,ttl) : run();
+    } catch { this.gap(`${label}不可用`); return []; }
+  }
+  days() {
+    return this.all(`SELECT day FROM calendar_day WHERE calendar_code='SSE' AND session IN ('full','half')
+      AND day <= (SELECT max(trade_date) FROM index_daily WHERE index_id='000001.SH') ORDER BY day`, [], "交易日历").map(r => String(r.day));
+  }
+  meta(requested: string | null, resolved: string | null, days = this.days()): LegacyMeta {
+    const latest = days.at(-1) ?? null;
+    return { available: this.available, db_latest_day: latest, requested_date: requested, resolved_date: resolved,
+      is_historical: Boolean(resolved && latest && resolved < latest), sync_last_ok_at: text(readSyncState(this.syncFile).state.last_ok_at), gaps: this.gaps };
+  }
+  session(requested: string | null) {
+    const days = this.days();
+    const at = requested === null ? days.length - 1 : days.filter(d => d <= requested).length - 1;
+    const day = at < 0 ? null : days[at] ?? null;
+    if (requested && day && day !== requested) this.gap(`所选日期没有已收盘历史数据，回退至 ${day}`);
+    if (!day && this.available) this.gap("所选日期前没有可用交易日");
+    return { day, days, at, nav: { min_date: days[0] ?? null, max_date: days.at(-1) ?? null, prev_date: days[at-1] ?? null, next_date: at < 0 ? null : days[at+1] ?? null } };
+  }
+}
+
+export interface ProcessResult { code: number | null; stdout: string; stderr: string; timedOut: boolean }
+/** Keep a bounded tail for sync output, and kill the process group so workers cannot outlive a timed-out task. */
+export function runProcess(file: string, args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv; timeout: number; max?: number; signal?: AbortSignal; recordWorker?: (signedPid: number) => void }): Promise<ProcessResult> {
+  return new Promise(resolve => {
+    if (opts.signal?.aborted) return resolve({ code:null,stdout:"",stderr:"已取消",timedOut:false });
+    const detached = process.platform !== "win32";
+    // The writer must not start until its identity is durable. If the parent dies
+    // before committing the lease update, the pipe closes without permission to run.
+    const gated = opts.recordWorker !== undefined;
+    const command = gated && detached ? "/bin/sh" : file;
+    const argv = !gated ? args : detached
+      ? ["-c", 'IFS= read -r ready && [ "$ready" = go ] && exec "$@"', "sync", file, ...args]
+      : ["-c", `import sys,runpy
+if sys.stdin.readline() != 'go\\n': sys.exit(1)
+mode, target, *args = sys.argv[1:]
+sys.argv = [target if mode == '-m' else '-c', *args]
+if mode == '-m': runpy.run_module(target, run_name='__main__', alter_sys=True)
+else: exec(compile(target, '<string>', 'exec'), {'__name__':'__main__'})`, ...args];
+    const child = spawn(command,argv,{ cwd:opts.cwd,env:{ ...(opts.env ?? process.env), PYTHONDONTWRITEBYTECODE:"1" },detached,stdio:[gated ? "pipe" : "ignore","pipe","pipe"],windowsHide:true });
+    let stdout="", stderr="", timedOut=false, launchFailed=false;
+    const max = opts.max ?? 8192;
+    child.stdout?.setEncoding("utf8").on("data", (s: string) => { stdout = (stdout+s).slice(-max); });
+    child.stderr?.setEncoding("utf8").on("data", (s: string) => { stderr = (stderr+s).slice(-max); });
+    const stop = () => { try { if (detached && child.pid) process.kill(-child.pid,"SIGKILL"); else child.kill("SIGKILL"); } catch { /* already exited */ } };
+    const timer = setTimeout(() => { timedOut=true; stop(); },opts.timeout);
+    opts.signal?.addEventListener("abort",stop,{once:true});
+    if (opts.signal?.aborted) stop();
+    child.on("error", e => { launchFailed=true; stderr = e.message; });
+    const stdin=child.stdin;
+    if (gated && stdin) {
+      stdin.on("error",e => { launchFailed=true; stderr += e.message; });
+      child.once("spawn",() => {
+        try {
+          opts.recordWorker!(detached ? -child.pid! : child.pid!);
+          if (!opts.signal?.aborted && !timedOut) stdin.end("go\n");
+          else stdin.end();
+        } catch (e) { launchFailed=true; stderr=String(e); stdin.end(); stop(); }
+      });
+    }
+    child.on("close", code => { clearTimeout(timer); opts.signal?.removeEventListener("abort",stop); resolve({ code:launchFailed ? null : code,stdout,stderr,timedOut }); });
+  });
+}
+
+const pitCode = `
+import json,sys,duckdb
+with duckdb.connect(sys.argv[1],read_only=True,config={'threads':2}) as db:
+    mode, a, b, c = sys.argv[2:6]
+    if mode == 'structure':
+        rows = db.execute("""WITH eligible AS (
+          SELECT b.security_id,b.trade_date,exchange,amount,tradestatus,
+            CASE WHEN tradestatus=1 AND volume>0 AND trade_date>list_date AND isfinite(pctChg) THEN pctChg END ret
+          FROM bars b JOIN security_master USING(security_id)
+          WHERE trade_date BETWEEN ? AND ? AND adjustflag='3'
+          AND (list_date IS NULL OR trade_date>=list_date) AND (delist_date IS NULL OR trade_date<=delist_date)
+          AND NOT (symbol='302132' AND trade_date BETWEEN DATE '2025-01-01' AND DATE '2025-02-16')
+          AND NOT (symbol='300114' AND trade_date>=DATE '2025-02-17')
+          AND ((exchange='SSE' AND symbol LIKE '6%') OR (exchange='SZSE' AND left(symbol,1) IN ('0','3')))
+        ), dates AS (
+          SELECT s.trade_date, i.snap_date FROM (SELECT DISTINCT trade_date FROM eligible) s
+          ASOF LEFT JOIN (SELECT DISTINCT snap_date FROM industry) i ON s.trade_date>=i.snap_date
+        )
+        SELECT 'breadth',CAST(trade_date AS VARCHAR),coalesce(exchange,'HS_ALL'),count(*),median(ret),
+          count_if(ret>3),count_if(ret< -3),count_if(ret>0),count_if(ret<0),count_if(ret=0),sum(amount) FILTER (WHERE tradestatus=1)
+          FROM eligible GROUP BY GROUPING SETS ((trade_date,exchange),(trade_date))
+        UNION ALL
+        SELECT 'industry',CAST(b.trade_date AS VARCHAR),coalesce(i.industry,''),count(*),avg(ret),sum(amount),NULL,NULL,NULL,NULL,NULL
+          FROM eligible b JOIN dates d USING(trade_date) LEFT JOIN industry i ON i.security_id=b.security_id AND i.snap_date=d.snap_date
+          WHERE ret IS NOT NULL GROUP BY 2,3""", [a,b]).fetchall()
+    else:
+        rows = db.execute("""SELECT cast(trade_date AS VARCHAR),open,high,low,close,preclose
+          FROM index_daily WHERE baostock_code=? AND trade_date BETWEEN ? AND ? ORDER BY trade_date""", [a,b,c]).fetchall()
+print(json.dumps(rows, allow_nan=False))
+`;
+export async function pitRows(d: LegacyData, mode: "structure" | "index", a: string, b = "", c = "", signal?:AbortSignal): Promise<unknown[][]> {
+  if (!d.pythonExists || !accessible(d.paths.duckdb)) { d.gap("历史 PIT DuckDB 或 Python 不可用"); return []; }
+  const key = `pit:${d.paths.duckdb}:${mode}:${a}:${b}:${c}`;
+  const pending = cachedRead(key, async () => {
+    const r = await runProcess(d.paths.python,["-c",pitCode,d.paths.duckdb,mode,a,b,c],{ cwd:d.paths.root,timeout:6000,max:3_000_000,signal });
+    if (r.code !== 0) return null;
+    try { const v: unknown = JSON.parse(r.stdout); return Array.isArray(v) ? v as unknown[][] : null; } catch { return null; }
+  },signal);
+  try { const r = await pending; if (r === null) d.gap("历史 PIT DuckDB 查询失败或超时"); return r ?? []; }
+  catch { signal?.throwIfAborted(); d.gap("历史 PIT DuckDB 查询不可用"); return []; }
+}

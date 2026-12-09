@@ -29,6 +29,11 @@ import type { JournalView } from "./journal.ts";
 import type { VaImportInfo, VaImportPreview, VaImportResult } from "./vaImport.ts";
 import type { ReportSource, ToolReceipt } from "./chatSources.ts";
 import type { UpdateActionName, UpdateInfo } from "./update.ts";
+import type {
+  DailyReviewLegacyResponse, FlowHorizon, FlowSignal, MacroCalendarResponse, MarketFilter,
+  MarketSyncStatus, MarketSyncTriggerResult, MarketTrendsResponse, MoneyFlowResponse,
+  SyncScope, TrendInterval, TurnoverScope,
+} from "./legacyTypes.ts";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -399,6 +404,75 @@ export const backend = {
     if (opts.refresh) q.set("refresh", "1");
     const qs = q.toString();
     return call<CalendarResult>(`/view/calendar${qs ? `?${qs}` : ""}`);
+  },
+  /** M1: 历史库状态与增量同步 */
+  marketSyncStatus: (signal?: AbortSignal) => call<MarketSyncStatus>("/view/market_sync", { signal }),
+  triggerMarketSync: (scope: SyncScope = "all") =>
+    call<MarketSyncTriggerResult>("/view/market_sync", { method: "POST", body: JSON.stringify({ scope }) }),
+  /** M2: 每日复盘历史与全维度视图 */
+  dailyReviewLegacy: (params: { date?: string; market?: MarketFilter } = {}, signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (params.date) q.set("date", params.date);
+    if (params.market) q.set("market", params.market);
+    const qs = q.toString();
+    return call<DailyReviewLegacyResponse>(`/view/daily_review_legacy${qs ? `?${qs}` : ""}`, { signal });
+  },
+  /** M2: 大盘多维走势时间序列 */
+  marketTrends: (params: {
+    index?: string;
+    market?: MarketFilter;
+    interval?: TrendInterval;
+    from?: string;
+    to?: string;
+    turnover_scope?: TurnoverScope;
+    overlays?: string[];
+  } = {}, signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (params.index) q.set("index", params.index);
+    if (params.market) q.set("market", params.market);
+    if (params.interval) q.set("interval", params.interval);
+    if (params.from) q.set("from", params.from);
+    if (params.to) q.set("to", params.to);
+    if (params.turnover_scope) q.set("turnover_scope", params.turnover_scope);
+    if (params.overlays && params.overlays.length > 0) q.set("overlays", params.overlays.join(","));
+    const qs = q.toString();
+    return call<MarketTrendsResponse>(`/view/market_trends${qs ? `?${qs}` : ""}`, { signal });
+  },
+  /** M3: 资金流向视图 */
+  moneyFlow: (params: {
+    date?: string;
+    market?: MarketFilter;
+    industry?: string;
+    signal?: FlowSignal;
+    horizon?: FlowHorizon;
+  } = {}, signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (params.date) q.set("date", params.date);
+    if (params.market) q.set("market", params.market);
+    if (params.industry) q.set("industry", params.industry);
+    if (params.signal) q.set("signal", params.signal);
+    if (params.horizon) q.set("horizon", params.horizon);
+    const qs = q.toString();
+    return call<MoneyFlowResponse>(`/view/money_flow${qs ? `?${qs}` : ""}`, { signal });
+  },
+  /** M4: 官方大事日历与月度解禁视图 */
+  macroCalendar: (params: {
+    month?: string;
+    country?: string;
+    topic?: string;
+    industry?: string;
+    pit_day?: string;
+    mode?: "month" | "upcoming";
+  } = {}, signal?: AbortSignal) => {
+    const q = new URLSearchParams();
+    if (params.month) q.set("month", params.month);
+    if (params.country) q.set("country", params.country);
+    if (params.topic) q.set("topic", params.topic);
+    if (params.industry) q.set("industry", params.industry);
+    if (params.pit_day) q.set("pit_day", params.pit_day);
+    if (params.mode) q.set("mode", params.mode);
+    const qs = q.toString();
+    return call<MacroCalendarResponse>(`/view/macro_calendar${qs ? `?${qs}` : ""}`, { signal });
   },
   /** 候选池:查询串由 candidateQuery 拼好(范围、各指标区间、排除项、是否重新取) */
   candidates: (query: string) => call<CandidateResult>(`/view/candidates?${query}`),

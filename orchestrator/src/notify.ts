@@ -57,6 +57,9 @@ export interface JobResult {
   note?: string;
 }
 
+/** Temporary contention: retry without consuming an execution attempt. */
+export class JobDeferred extends Error {}
+
 export interface ScheduledJobDef {
   id: string;
   label: string;
@@ -64,6 +67,8 @@ export interface ScheduledJobDef {
   /** 默认时刻 HH:MM(计划时区),用户可改 */
   at: string;
   defaultEnabled: boolean;
+  /** Independent serial lane for long jobs. Runners must settle promptly after abort. */
+  background?: { lane: string; timeoutMs: number };
   run(job: JobContext): Promise<JobResult>;
 }
 
@@ -115,6 +120,9 @@ export function validateSchedule(def: ScheduleDef): void {
     seen.add(j.id);
     if (!HM.test(j.at)) throw new Error(`定时任务 ${j.id} 的时刻不是 HH:MM:${j.at}`);
     if (typeof j.run !== "function") throw new Error(`定时任务 ${j.id} 缺少 run`);
+    if (j.background && (!JOB_ID.test(j.background.lane) || !Number.isInteger(j.background.timeoutMs) || j.background.timeoutMs < 1 || j.background.timeoutMs > 2_147_483_647)) {
+      throw new Error(`定时任务 ${j.id} 的后台队列或超时不合法`);
+    }
   }
 }
 
@@ -139,6 +147,7 @@ interface JobState {
   status?: "ok" | "failed" | "blocked" | "skipped" | "running";
   note?: string;
   attempt?: { day: string; n: number; retry_after?: string };
+  worker_pid?: number;
   data?: unknown;
 }
 
@@ -510,10 +519,25 @@ const MAX_ATTEMPTS = 3;
 const DEDUPE_MS = 24 * 3600_000;
 
 const running = new Set<string>();
+const backgroundLanes = new Set<string>();
+const laneKey = (ctx: ServiceContext, job: ScheduledJobDef) => job.background ? `${ctx.dataRoot}\0${job.background.lane}` : null;
 const ticking = new Set<string>();
 
-function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>, what: string): Promise<T> {
+function backgroundActive(st?: JobState): boolean {
+  const pid = st?.worker_pid;
+  if (st?.status !== "running" || typeof pid !== "number" || !Number.isInteger(pid) || pid < 1 || pid > 2_147_483_647 || pid === process.pid) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+
+async function withTimeout<T>(ms: number, fn: (signal: AbortSignal) => Promise<T>, what: string, waitForCleanup = false): Promise<T> {
   const ac = new AbortController();
+  if (waitForCleanup) {
+    const reason = new Error(`${what}超时(${Math.round(ms / 1000)} 秒)`);
+    const timer = setTimeout(() => ac.abort(reason), ms);
+    try { return await fn(ac.signal); }
+    finally { clearTimeout(timer); ac.signal.throwIfAborted(); }
+  }
   let timer: NodeJS.Timeout | undefined;
   return Promise.race([
     fn(ac.signal),
@@ -574,16 +598,25 @@ async function deliver(ctx: ServiceContext, job: ScheduledJobDef, messages: Noti
   return [...new Set(notes.filter(Boolean))].join(";");
 }
 
-async function runJob(ctx: ServiceContext, def: ScheduleDef, job: ScheduledJobDef, now: Date, manual: boolean, deps: Deps): Promise<JobState> {
+async function runJob(ctx: ServiceContext, def: ScheduleDef, job: ScheduledJobDef, now: Date, manual: boolean, deps: Deps, clock: () => Date = () => new Date(), started?: () => void): Promise<JobState> {
   const key = `${ctx.dataRoot}\0${job.id}`;
-  if (running.has(key)) throw new ServiceError("notify_busy", `「${job.label}」正在运行,等它跑完再试`);
-  running.add(key);
+  const lane = laneKey(ctx, job);
+  if (running.has(key) || (lane && backgroundLanes.has(lane))) throw new ServiceError("notify_busy", `「${job.label}」或同队列任务正在运行,等它跑完再试`);
   const { day, hm } = localClock(now, def.timeZone);
+  running.add(key);
+  if (lane) backgroundLanes.add(lane);
   try {
-    const prev = loadState(ctx.dataRoot).jobs[job.id] ?? {};
-    await mutateState(ctx.dataRoot, (s) => { s.jobs[job.id] = { ...prev, status: "running", note: "正在运行" }; });
+    const state = loadState(ctx.dataRoot);
+    if (lane && def.jobs.some(j => laneKey(ctx,j) === lane && backgroundActive(state.jobs[j.id]))) {
+      throw new ServiceError("notify_busy", `「${job.label}」或同队列任务正在运行,等它跑完再试`);
+    }
+    const { worker_pid: _oldPid, ...prev } = state.jobs[job.id] ?? {};
+    await mutateState(ctx.dataRoot, (s) => {
+      s.jobs[job.id] = { ...prev, status:"running", note:"正在运行", ...(lane ? { worker_pid:process.pid } : {}) };
+    });
+    started?.();
     try {
-      const r = checkResult(await withTimeout(JOB_TIMEOUT_MS, (signal) => job.run({ ctx, day, now, signal, state: prev.data, manual, at: jobAt(loadSettings(ctx.dataRoot), job) }), `「${job.label}」`));
+      const r = checkResult(await withTimeout(job.background?.timeoutMs ?? JOB_TIMEOUT_MS, (signal) => job.run({ ctx, day, now, signal, state: prev.data, manual, at: jobAt(loadSettings(ctx.dataRoot), job) }), `「${job.label}」`, Boolean(lane)));
       const pushNote = await deliver(ctx, job, r.messages, now, hm, manual, deps);
       const note = [r.note ?? (r.messages.length ? `生成 ${r.messages.length} 条` : "没有要提醒的"), pushNote].filter(Boolean).join(";");
       const next: JobState = {
@@ -596,12 +629,19 @@ async function runJob(ctx: ServiceContext, def: ScheduleDef, job: ScheduledJobDe
       return next;
     } catch (e) {
       const reason = e instanceof Error ? e.message : String(e);
-      const n = !manual && prev.attempt?.day === day ? prev.attempt.n + 1 : 1;
+      const nBefore = prev.attempt?.day === day ? prev.attempt.n : 0;
+      const retryAfter = () => new Date((job.background ? clock() : now).getTime() + RETRY_AFTER_MS).toISOString();
+      if (!manual && e instanceof JobDeferred) {
+        const next: JobState = { ...prev, status:"blocked", note:`暂缓,10 分钟后重试:${reason}`, attempt:{ day,n:nBefore,retry_after:retryAfter() } };
+        await mutateState(ctx.dataRoot, s => { s.jobs[job.id]=next; });
+        return next;
+      }
+      const n = !manual ? nBefore + 1 : 1;
       const giveUp = manual || n >= MAX_ATTEMPTS;
       const next: JobState = {
         ...prev, last_run_at: now.toISOString(), status: "failed",
         note: manual ? `手动运行失败:${reason}` : giveUp ? `今天试了 ${n} 次都失败:${reason}` : `第 ${n} 次失败,10 分钟后重试:${reason}`,
-        ...(manual ? {} : giveUp ? { last_day: day, attempt: { day, n } } : { attempt: { day, n, retry_after: new Date(now.getTime() + RETRY_AFTER_MS).toISOString() } }),
+        ...(manual ? {} : giveUp ? { last_day: day, attempt: { day, n } } : { attempt: { day, n, retry_after: retryAfter() } }),
       };
       await mutateState(ctx.dataRoot, (s) => { s.jobs[job.id] = next; });
       if (!manual && giveUp) {
@@ -612,6 +652,7 @@ async function runJob(ctx: ServiceContext, def: ScheduleDef, job: ScheduledJobDe
     }
   } finally {
     running.delete(key);
+    if (lane) backgroundLanes.delete(lane);
   }
 }
 
@@ -703,6 +744,8 @@ export async function tick(ctx: ServiceContext, opts: { now?: Date; clock?: () =
     const state = loadState(ctx.dataRoot);
     const due = def.jobs.filter((j) => {
       const st = state.jobs[j.id];
+      const lane = laneKey(ctx,j);
+      if (lane && (backgroundLanes.has(lane) || def.jobs.some(other => laneKey(ctx,other) === lane && backgroundActive(state.jobs[other.id])))) return false;
       if (!jobEnabled(settings, j) || jobAt(settings, j) > hm || st?.last_day === day) return false;
       const retry = st?.attempt?.day === day ? Date.parse(st.attempt.retry_after ?? "") : Number.NaN;
       return !(Number.isFinite(retry) && retry > now.getTime());
@@ -743,6 +786,20 @@ export async function tick(ctx: ServiceContext, opts: { now?: Date; clock?: () =
         break;
       }
       if (jobAt(settings, j) > c.hm) { report.ran.push({ id: j.id, status: "deferred", note: "时钟往回调了,还没到点" }); continue; }
+      const lane = laneKey(ctx,j);
+      if (lane) {
+        if (backgroundLanes.has(lane)) continue;
+        // Publish the running marker while the tick lock is still held. Do not
+        // hold that lock for the duration of the background job itself.
+        const launched = await new Promise<boolean>(resolve => {
+          void runJob(ctx,def,j,at,false,opts.deps ?? {},clock,() => resolve(true)).catch(e => {
+            resolve(false);
+            console.error(`[notify] ${j.id}: ${scrubSecrets(String(e))}`);
+          });
+        });
+        if (launched) report.ran.push({ id:j.id,status:"running" });
+        continue;
+      }
       const st = await runJob(ctx, def, j, at, false, opts.deps ?? {}).catch((e): JobState => ({ status: "failed", note: e instanceof Error ? e.message : String(e) }));
       report.ran.push({ id: j.id, status: st.status ?? "ok", ...(st.note ? { note: st.note } : {}) });
     }
@@ -790,8 +847,8 @@ export function notifyOverview(ctx: ServiceContext, opts: { def?: ScheduleDef | 
     },
     jobs: (def?.jobs ?? []).map((j) => {
       const st = state.jobs[j.id] ?? {};
-      const busy = running.has(`${ctx.dataRoot}\0${j.id}`);
-      // 记着「运行中」、这个进程里却没在跑:上次跑到一半程序被关掉或重启了,别一直显示运行中
+      const busy = running.has(`${ctx.dataRoot}\0${j.id}`) || Boolean(j.background && backgroundActive(st));
+      // 记着「运行中」、却没有存活的执行者:上次跑到一半程序被关掉或重启了,别一直显示运行中
       const cut = st.status === "running" && !busy;
       return {
         id: j.id, label: j.label, description: j.description, default_at: j.at, at: jobAt(settings, j), enabled: jobEnabled(settings, j),

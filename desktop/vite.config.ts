@@ -55,6 +55,8 @@ const apiProxy: Record<string, ProxyOptions> = {
     rewrite: (p) => p.replace(/^\/api/, ""),
     configure(proxy) {
       proxy.on("proxyReq", (proxyReq) => {
+        // 注入的是工作台凭据，不是本机直连客户端的凭据；即使 Host 正确也必须标记代理流量。
+        proxyReq.setHeader("Via", "1.1 vra-ui");
         // LAN / 远程请求已经通过前置同源检查，此处才归一化为后端认可的回环 Origin。
         if (lan || remote) proxyReq.setHeader("origin", `http://127.0.0.1:${uiPort}`);
         // 访问 cookie 只给页面服务器看，不往后端带。

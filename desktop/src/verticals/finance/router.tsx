@@ -26,6 +26,7 @@ export const router = createBrowserRouter([
       { path: "/journal", lazy: async () => ({ Component: (await import("@/pages/Journal")).Journal }) },
       { path: "/journal/:tab", lazy: async () => ({ Component: (await import("@/pages/Journal")).Journal }) },
       { path: "/daily-review", lazy: async () => ({ Component: (await import("@/pages/DailyReview")).DailyReview }) },
+      { path: "/money-flow", lazy: async () => ({ Component: (await import("@/pages/MoneyFlow")).MoneyFlow }) },
       { path: "/intel", lazy: async () => ({ Component: (await import("@/pages/Intel")).Intel }) },
       { path: "/intel/:tab", lazy: async () => ({ Component: (await import("@/pages/Intel")).Intel }) },
       { path: "/signals", lazy: async () => ({ Component: (await import("@/pages/Signals")).Signals }) },

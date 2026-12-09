@@ -14,10 +14,12 @@ test("#34 LAN 默认为关，仅同源请求可被归一化，跨站请求不得
   let seen = 0;
   let forwardedOrigin: string | undefined;
   let forwardedToken: string | undefined;
+  let forwardedVia: string | undefined;
   const target = http.createServer((req, res) => {
     seen += 1;
     forwardedOrigin = req.headers.origin;
     forwardedToken = req.headers.authorization;
+    forwardedVia = req.headers.via;
     res.end("local backend");
   });
   target.listen(0, "127.0.0.1");
@@ -40,6 +42,7 @@ test("#34 LAN 默认为关，仅同源请求可被归一化，跨站请求不得
           "Content-Type": "application/json" }, body: "{}" })).status, 200);
         assert.equal(forwardedOrigin, setting === "1" ? `http://127.0.0.1:${UI_PORT}` : origin);
         assert.equal(forwardedToken, "Bearer synthetic-lan-proxy-test-token");
+        assert.equal(forwardedVia, "1.1 vra-ui", "本机模式也要标记由代理注入的凭据");
         if (setting === "1") {
           for (const badOrigin of ["https://evil.example", "null", `${origin}/path`, origin.replace("http:", "https:")]) {
             const before = seen;

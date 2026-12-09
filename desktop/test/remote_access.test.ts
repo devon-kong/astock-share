@@ -244,6 +244,7 @@ test("远程访问:没口令什么都拿不到;分享链接换 HttpOnly cookie �
       assert.equal(seen, before + 1);
       assert.equal(last.origin, `http://127.0.0.1:${UI_PORT}`);
       assert.equal(last.authorization, "Bearer synthetic-remote-proxy-test-token");
+      assert.equal(last.via, "1.1 vra-ui");
       assert.equal(last.cookie, undefined, "访问口令只给页面服务器,不往后端带");
     }
 

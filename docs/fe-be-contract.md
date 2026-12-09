@@ -9,16 +9,16 @@
 
 ## 0. 全局约定
 
-1. **挂载方式**：全部新增接口使用 `registerView()` 注册，前端通过 `backend.ts` 的 `call("/view/<id>...")` 访问（由 Vite 代理注入 `.local/api.token`）。
+1. **挂载方式**：全部新增接口使用 `registerView()` 注册。除 `agent_snapshot` 外，前端通过 `backend.ts` 的 `call("/view/<id>...")` 访问（Vite 注入 `.local/api.token` 并以 `Via` 标记代理请求）。`agent_snapshot` 只接受本机直连，不经过前端代理。
 2. **金额与百分比单位**：
-   - `market.sqlite` 与 `calendar-unlocks.json` 中的原始金额单位为**人民币分（minor）**。
+   - `market.sqlite` 与 `calendar-unlocks.json` 中的原始金额按各自币种以**分（minor）**存储。
    - **后端统一转换**：
-     - 凡字段名无特殊后缀的金额字段（如 `turnover`, `total_cap`, `float_cap`, `net`, `super_net`, `large_net`, `buy`, `sell`, `margin_buy`, `margin_net`），单位一律为**人民币元（`number | null`）**（`minor / 100`）。
-     - 凡后缀为 `_yi` 的字段（如 `unlock_yi`），单位为**亿元（`number | null`）**（`minor / 1e10`）。
+     - 凡字段名无特殊后缀的金额字段（如 `turnover`, `total_cap`, `float_cap`, `net`, `super_net`, `large_net`, `buy`, `sell`, `margin_buy`, `margin_net`），单位为**元（`number | null`）**（`minor / 100`）；默认人民币，南向互联互通金额为港元、不作汇率换算。
+     - 后缀为 `_yi` 的金额字段（如 `unlock_banner.amount_yi`）已转换为**亿元**（`minor / 1e10`），前端直接显示，不再除以 `1e8`。
    - **百分比字段**（如 `change_pct`, `up_ratio`, `turnover_rate`, `median_pct`, `excess_5d_pct`, `intensity_pct`, `coverage_pct`, `top3_share_pct`）：统一为**百分点数**（例：`+1.25` 表示 `+1.25%`，`54.3` 表示 `54.3%`）。
 3. **空值与降级**：
    - 任何缺失、未披露、历史不适用字段一律返回 `null`，**严禁以 `0` 顶替**。
-   - 所有视图均携带统一 `meta: LegacyMeta`：
+   - `daily_review_legacy`、`market_trends`、`money_flow`、`macro_calendar` 携带统一 `meta: LegacyMeta`；`market_sync` 和 `agent_snapshot` 的外层遵循各自的专用结构：
      ```ts
      export interface LegacyMeta {
        available: boolean;           // legacy 数据库是否可读

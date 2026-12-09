@@ -268,10 +268,6 @@ export async function fetchEndpoint(
   const ep = endpointDef(ctx, req.endpoint);
   const session = String(req.session ?? "default");
   if (!SESSION_RE.test(session)) throw new ServiceError("bad_session", `非法 session ${show(session)}`);
-  const outDir = safePath(ctx, "mcp", session);
-  fs.mkdirSync(path.join(outDir, "fetch"), { recursive: true });
-  fs.mkdirSync(path.join(outDir, "raw"), { recursive: true });
-  safePath(ctx, "mcp", session, "fetch");  // 创建后再查一次(防 mkdir 途中被替换成链接)
   const scriptsDir = path.join(ctx.repoRoot, ".agents", "skills", "data-access", "scripts");
   // 🔴 命令构造只有一处真相:registry.ts 的 fetchArgv(legacy → 脚本自身;其余 → fetch_endpoint.py)。
   //    这里原先手写了第二份、漏掉 legacy 分支 —— 结果 8 个 legacy 端点经 POST /fetch 一律返回
@@ -308,6 +304,11 @@ export async function fetchEndpoint(
   if (flying) return subscribeFlight(flying, req.signal);
   const controller = new AbortController();
   const run = (async (): Promise<FetchResult> => {
+    const outDir = safePath(ctx, "mcp", session);
+    fs.mkdirSync(safePath(ctx, "mcp", session, "fetch"), { recursive: true });
+    fs.mkdirSync(safePath(ctx, "mcp", session, "raw"), { recursive: true });
+    safePath(ctx, "mcp", session, "fetch");  // 创建后再查一次(防 mkdir 途中被替换成链接)
+    safePath(ctx, "mcp", session, "raw");
     const argv = fetchArgv(ep, ep.id, { scriptsDir, symbol, runDir: outDir });
     if (Object.keys(args).length) {
       if (ep.module === "legacy") throw new ServiceError("args_unsupported", `端点 ${ep.id} 是 legacy 脚本,不接受 args`);

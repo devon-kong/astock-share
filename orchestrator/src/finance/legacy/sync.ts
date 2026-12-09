@@ -1,0 +1,201 @@
+import path from "node:path";
+import { JobDeferred, type JobContext, type JobResult } from "../../notify.ts";
+import { ServiceError, type ServiceContext } from "../../service.ts";
+import { LegacyData, accessible, chinaDay, choice, invalidateLegacyCache, num, obj, runProcess, shiftDay, text } from "./db.ts";
+import { claimSync, readSyncState } from "./sync_lock.ts";
+
+const SCOPES = ["market_close", "post_disclosure", "all"] as const;
+export type SyncScope = typeof SCOPES[number];
+type Task = { id: string; label: string; args: string[]; timeout: number };
+type TaskSummary = { id: string; label: string; status: "ok" | "failed" | "skipped" | "running"; started_at: string | null; finished_at: string | null; exit_code: number | null; summary: string };
+type StatusFile = { current_scope: SyncScope | null; last_run_at: string; last_ok_at: string | null; last_error: string | null; db_latest_day: string | null; running: boolean; tasks: TaskSummary[] };
+const tables = [
+  ["index_daily", "交易所指数", "trade_date"], ["benchmark_close_daily", "国证 A 指", "trade_date"],
+  ["market_daily", "交易所成交与市值", "trade_date"], ["market_breadth_daily", "市场宽度", "trade_date"],
+  ["stock_money_flow_daily", "逐股资金", "trade_date"], ["market_money_flow_daily", "市场与行业资金", "trade_date"],
+  ["margin_flow_daily", "融资", "trade_date"], ["connect_daily", "互联互通", "trade_date"],
+  ["market_event", "市场公告", "published_local_date"], ["event_calendar_entry", "官方大事日历", "calendar_date"],
+] as const;
+
+export function marketSyncStatus(ctx: ServiceContext) {
+  const d = new LegacyData(ctx);
+  try {
+    const { state,busy } = readSyncState(d.syncFile);
+    const scope = SCOPES.find(s => s === state.current_scope) ?? null;
+    const interrupted = !busy && state.running === true;
+    const tasks = Array.isArray(state.tasks) ? state.tasks.flatMap((raw): TaskSummary[] => {
+      const item = obj(raw), id = text(item.id), label = text(item.label);
+      const { status } = item;
+      if (!id || !label || (status !== "ok" && status !== "failed" && status !== "skipped" && status !== "running")) {
+        d.gap("同步状态包含无法读取的任务记录");
+        return [];
+      }
+      const wasInterrupted = interrupted && status === "running";
+      return [{id,label,status:wasInterrupted ? "failed" : status,started_at:text(item.started_at),finished_at:text(item.finished_at),
+        exit_code:num(item.exit_code),summary:wasInterrupted ? "上一进程中断" : text(item.summary) ?? ""}];
+    }) : [];
+    if (interrupted) d.gap("上一次同步进程中断");
+    const coverage = d.available ? tables.map(([table,label,date]) => {
+      const r = d.all(`SELECT (SELECT min(${date}) FROM ${table}) AS min_date,
+        (SELECT max(${date}) FROM ${table}) AS max_date,(SELECT count(*) FROM ${table}) AS n`, [],label,120_000)[0];
+      return { table,label,min_date:text(r?.min_date),max_date:text(r?.max_date),rows:num(r?.n) ?? 0 };
+    }) : [];
+    const days = d.days();
+    return { available:d.available, legacy_root:d.paths.root,sqlite_exists:d.sqliteExists,unlocks_exists:d.unlocksExists,python_exists:d.pythonExists,
+      db_latest_day:days.at(-1) ?? null,running:busy,current_scope:busy ? scope : null,last_run_at:text(state.last_run_at),last_ok_at:text(state.last_ok_at),
+      last_error:interrupted ? "上一进程中断" : text(state.last_error),tasks,coverage,gaps:d.gaps };
+  } finally { d.close(); }
+}
+
+// Reuse the verified legacy writers but limit writes to missing/recent sessions; the `full` CLI traverses the whole archive.
+const marketClose = `
+import sys
+from datetime import date,timedelta
+from stock_market.pipeline import ROOT,INDEXES,connect_db,calendar_dates,seed,get_markets
+from stock_market.sources import index_series
+from stock_market.national_index import load_cni
+from concurrent.futures import ThreadPoolExecutor
+end,start=sys.argv[1:3]
+cal=calendar_dates(end)
+mainland=cal[0]
+if end not in mainland:
+    print('指定日期不是 A 股交易日')
+    raise SystemExit(3)
+days={d for d in mainland if start<=d<=end}
+warm=(date.fromisoformat(start)-timedelta(days=15)).isoformat()
+with ThreadPoolExecutor(4) as pool:
+    indexes=dict(zip(INDEXES,pool.map(lambda k:index_series(k,warm,end,True),INDEXES)))
+for k,(rows,_) in indexes.items():
+    if not days.issubset(rows): raise ValueError(f'{k} 指数缺少待同步交易日')
+with connect_db(ROOT/'data/market.sqlite') as db:
+    seed(db,indexes,{},cal,end,days)
+    get_markets(db,days,4,True)
+    missing=[(day,scope) for day in days for scope in ('SSE_A','SZSE_A','BSE_TOTAL') if db.execute('SELECT count(*) FROM market_daily WHERE trade_date=? AND scope_id=? AND metric IN (\"turnover\",\"total_cap\",\"float_cap\") AND value IS NOT NULL',(day,scope)).fetchone()[0]<3]
+    if missing: raise ValueError(f'三所成交额或市值缺口: {missing}')
+    load_cni(db,end,True,start=start)
+print('市场指数、交易日、三所成交与市值已归档',end)
+`;
+const financeCode = `
+import sys
+from stock_market.money_flow import financing,connect_db,ROOT
+with connect_db(ROOT/'data/market.sqlite') as db:
+    financing(db,sys.argv[1],sys.argv[2],True)
+print('融资披露更新完成')
+`;
+const cmd = (id: string,label: string,args: string[],minutes: number): Task => ({id,label,args,timeout:minutes*60_000});
+function taskPlan(scope: SyncScope, closeDay: string, latest: string | null, asOf: string, disclosureDay: string) {
+  // This is incremental, not an archive bootstrap. Limit one run to a week of new exchange sessions.
+  const floor = shiftDay(closeDay,-6);
+  const next = latest && latest < closeDay ? shiftDay(latest,1) : closeDay;
+  const start = next < floor ? floor : next;
+  const close = [
+    cmd("market_prices","指数、成交额和市值",["-c",marketClose,closeDay,start],8),
+    cmd("daily_breadth","三所市场宽度",["-m","stock_market.daily_breadth",closeDay,"--apply"],5),
+    cmd("daily_structure","市场结构与风格",["-m","stock_market.daily_structure",closeDay],5),
+    // The CLI always invokes financing; use its public helpers for a close-only run.
+    cmd("stock_flow","新浪四档和行业资金",["-c",`import sys\nfrom datetime import datetime\nfrom zoneinfo import ZoneInfo\nfrom stock_market.money_flow import ROOT,connect_db,capture,ingest\nstart,end=sys.argv[1:3]\nwith connect_db(ROOT/'data/market.sqlite') as db:\n    now=datetime.now(ZoneInfo('Asia/Shanghai'))\n    if now.date().isoformat()==end and now.hour>=15:\n        capture(db,start,end)\n    ingest(db,start,end)\nprint('四档资金与行业归档完成',end)`,start,closeDay],9),
+  ];
+  const disclosure = [
+    cmd("margin","融资买入与净买入",["-c",financeCode,shiftDay(disclosureDay,-10),disclosureDay],6),
+    cmd("connect_close","互联互通收盘",["-m","stock_market.connect_close",disclosureDay],5),
+    cmd("event_calendar","中美官方大事与解禁快照",["-m","stock_market.event_calendar","--as-of",asOf,"--no-render"],12),
+  ];
+  return scope === "market_close" ? close : scope === "post_disclosure" ? disclosure : [...close,...disclosure];
+}
+type Options = { runner?: typeof runProcess; now?: Date; scheduledDay?: string; signal?: AbortSignal };
+function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
+  const old = marketSyncStatus(ctx);
+  const response = (accepted: boolean,already_running: boolean,message: string,status = old, completion: Promise<string | null> | null = null) =>
+    ({ result:{accepted,already_running,scope,message,status},completion });
+  if (old.running) return response(false,true,"同步任务正在运行");
+  const p = new LegacyData(ctx);
+  let day: string;
+  try {
+    opts.signal?.throwIfAborted();
+    if (!p.syncFile || !p.available || !p.pythonExists || !accessible(path.join(p.paths.root,"stock_market"),true)) return response(false,false,"旧库、Python 或同步模块不可用");
+    const now = opts.now ?? new Date();
+    const today = opts.scheduledDay ?? chinaDay(now);
+    const hhmm = new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Shanghai",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(now);
+    // Scheduler gates today's sessions; manual runs without a confirmed session use the archive unless it's a weekday after close.
+    const afterClose = hhmm >= "15:15";
+    const weekday = new Date(`${today}T00:00:00Z`).getUTCDay();
+    const archived = p.session(afterClose ? today : shiftDay(today,-1)).day;
+    const known = p.all("SELECT session FROM calendar_day WHERE calendar_code='SSE' AND day=?",[today],"交易日历")[0]?.session;
+    const todayClosed = afterClose && (opts.scheduledDay || known === "full" || known === "half" || (!known && weekday > 0 && weekday < 6));
+    day = todayClosed ? today : archived ?? "";
+    const disclosureDay = scope === "all" || (afterClose && opts.scheduledDay) ? day : archived ?? day;
+    if (!day) return response(false,false,"没有可同步的已收盘交易日");
+    const tasks = taskPlan(scope,day,old.db_latest_day,today,disclosureDay);
+    const state: StatusFile = { current_scope:scope,last_run_at:now.toISOString(),last_ok_at:null,last_error:null,db_latest_day:old.db_latest_day,running:true,
+      tasks:tasks.map(({id,label})=>({id,label,status:"skipped",started_at:null,finished_at:null,exit_code:null,summary:"等待运行"})) };
+    const lease = claimSync(p.syncFile, previous => {
+      state.last_ok_at=text(previous.last_ok_at);
+      return state;
+    });
+    if (!lease) return response(false,true,"同步锁已被占用",marketSyncStatus(ctx));
+    const promise = (async () => {
+      try {
+        let nonTradingDay = false;
+        for (const [i,t] of tasks.entries()) {
+          const s = state.tasks[i]!;
+          if (nonTradingDay && ["daily_breadth","daily_structure","stock_flow"].includes(t.id)) {
+            s.summary = "指定日期不是 A 股交易日";
+            continue;
+          }
+          const retry = nonTradingDay && archived && disclosureDay !== archived
+            ? taskPlan("post_disclosure",archived,old.db_latest_day,today,archived).find(x => x.id === t.id)
+            : undefined;
+          Object.assign(s,{status:"running",started_at:new Date().toISOString(),summary:"运行中"});
+          opts.signal?.throwIfAborted();
+          lease.write(state);
+          try {
+            const r = await (opts.runner ?? runProcess)(p.paths.python,(retry ?? t).args,{cwd:p.paths.root,timeout:t.timeout,signal:opts.signal,recordWorker:lease.recordWorker});
+            const lingering = lease.workerAlive();
+            const failed = r.timedOut || opts.signal?.aborted || lingering;
+            nonTradingDay ||= !failed && t.id === "market_prices" && r.code === 3;
+            Object.assign(s,{ status:failed ? "failed" : t.id === "market_prices" && nonTradingDay ? "skipped" : r.code === 0 ? "ok" : "failed",exit_code:r.code,summary:[r.timedOut ? "任务超时" : null,lingering ? "同步子进程组仍在运行" : null,r.stdout.trim(),r.stderr.trim()].filter(Boolean).join("\n").slice(-1800) || (r.code === 0 ? "完成" : "进程异常退出") });
+          } catch (e) { Object.assign(s,{status:"failed",summary:String(e).slice(0,500)}); }
+          s.finished_at = new Date().toISOString();
+          if (s.status === "failed") state.last_error = `${t.label}未完成`;
+          lease.write(state);
+          if (lease.workerAlive() || opts.signal?.aborted) break;
+        }
+        if (!state.last_error) {
+          if (state.tasks.some(t => t.status === "ok")) state.last_ok_at = new Date().toISOString();
+          else state.last_error = "没有已完成的同步任务";
+        }
+      } catch (e) { state.last_error = String(e).slice(0,500); }
+      finally {
+        try {
+          invalidateLegacyCache();
+          const fresh = new LegacyData(ctx);
+          try { state.db_latest_day = fresh.days().at(-1) ?? null; } finally { fresh.close(); }
+        } catch (e) { state.last_error = String(e).slice(0,500); }
+        finally { state.running = false; state.current_scope = null; lease.finish(state); }
+      }
+      return state.last_error;
+    })();
+    return response(true,false,"同步已启动",{...old,running:true,current_scope:scope,last_run_at:state.last_run_at,last_ok_at:state.last_ok_at,last_error:null,tasks:state.tasks.map(s => ({...s}))},promise);
+  } finally { p.close(); }
+}
+export function triggerMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options = {}) {
+  const { result,completion } = startMarketSync(ctx,scope,opts);
+  void completion?.catch(e => console.error("历史数据同步状态写入失败",e));
+  return result;
+}
+export async function marketSyncView(ctx: ServiceContext) {
+  return marketSyncStatus(ctx);
+}
+export function marketSyncAct(ctx: ServiceContext, body: unknown) {
+  const v = obj(body).scope;
+  if (v !== undefined && (typeof v !== "string" || !SCOPES.includes(v as SyncScope))) throw new ServiceError("bad_request","无效的同步范围");
+  return triggerMarketSync(ctx,choice(v as string | undefined,SCOPES,"all"));
+}
+export async function legacySyncJob(j: JobContext, scope: Exclude<SyncScope,"all">): Promise<JobResult> {
+  const { result, completion } = startMarketSync(j.ctx,scope,{ now:j.now,scheduledDay:j.day,signal:j.signal });
+  if (result.already_running) throw new JobDeferred(result.message);
+  if (!completion) throw new ServiceError("sync_unavailable",result.message);
+  const failure = await completion;
+  if (failure) throw new ServiceError("sync_failed",failure);
+  return { messages:[],note:"同步已完成" };
+}

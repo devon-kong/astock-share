@@ -1,0 +1,520 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
+import "../src/finance/register_tasks.ts";
+import { listViews, runView, runViewAction } from "../src/views.ts";
+import { createApiServer } from "../src/api.ts";
+import { API_COOKIE } from "../src/brand.ts";
+import { assistantTools, ledgerInsertMany, repoRootFromHere, type ServiceContext } from "../src/service.ts";
+import { LegacyData, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
+import { marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
+import { dailyReview } from "../src/finance/legacy/review.ts";
+import { marketTrends } from "../src/finance/legacy/trends.ts";
+import { moneyFlow } from "../src/finance/legacy/money_flow.ts";
+import { macroCalendar } from "../src/finance/legacy/calendar.ts";
+import { agentSnapshot } from "../src/finance/legacy/agent_snapshot.ts";
+import { FINANCE_SCHEDULE } from "../src/finance/schedule.ts";
+import { claimSync, processAlive, syncStore } from "../src/finance/legacy/sync_lock.ts";
+import { notifyOverview, tick, type ScheduleDef } from "../src/notify.ts";
+import { snapshotKey, writeSnapshot } from "../src/snapshot.ts";
+
+const repoRoot=repoRootFromHere();
+const source=legacyPaths(repoRoot);
+const real=Boolean(process.env.VRA_LEGACY_STOCK_ROOT);
+const latest="2026-12-07", pivot="2025-06-05";
+const sig=new AbortController().signal;
+
+function context(t:TestContext):ServiceContext {
+  const dataRoot=fs.mkdtempSync(path.join(os.tmpdir(),"legacy-views-"));
+  t.after(()=>fs.rmSync(dataRoot,{recursive:true,force:true}));
+  return {repoRoot,dataRoot,python:process.env.PYTHON ?? "python3",node:process.execPath};
+}
+function useRoot(t:TestContext,root:string) {
+  const previous=process.env.VRA_LEGACY_STOCK_ROOT;
+  process.env.VRA_LEGACY_STOCK_ROOT=root;
+  t.after(()=>{ if(previous===undefined) delete process.env.VRA_LEGACY_STOCK_ROOT; else process.env.VRA_LEGACY_STOCK_ROOT=previous; });
+}
+const closeTo=(got:number|null,want:number,epsilon=0.01)=>assert.ok(got!==null && Math.abs(got-want)<epsilon,`${got} != ${want}`);
+async function until(pred:()=>boolean, reason:string) {
+  for(let i=0;i<500;i++) { if(pred()) return; await delay(10); }
+  assert.fail(reason);
+}
+function fixture(t:TestContext, python:string) {
+  const ctx=context(t), root=path.join(ctx.dataRoot,"fixture");
+  useRoot(t,root);
+  for(const dir of ["data","stock_market",".venv/bin"]) fs.mkdirSync(path.join(root,dir),{recursive:true});
+  fs.writeFileSync(path.join(root,".venv/bin/python"),python,{mode:0o700});
+  const sqlite=path.join(root,"data/market.sqlite"), db=new DatabaseSync(sqlite);
+  db.exec(`CREATE TABLE calendar_day(calendar_code,day,session); INSERT INTO calendar_day VALUES('SSE','2026-12-04','full'),('SSE','2026-12-07','full');
+    CREATE TABLE index_daily(index_id,trade_date); INSERT INTO index_daily VALUES('000001.SH','2026-12-04');`);
+  db.close();
+  return {ctx,root,sqlite};
+}
+function tree(root:string) {
+  return fs.readdirSync(root,{recursive:true,encoding:"utf8"}).sort().map(rel=>{
+    const file=path.join(root,rel), s=fs.statSync(file);
+    return [rel,s.isDirectory()?"dir":createHash("sha256").update(fs.readFileSync(file)).digest("hex"),s.mtimeMs];
+  });
+}
+
+function trackedFiles() {
+  const store=syncStore(source.sqlite);
+  return [source.sqlite,`${source.sqlite}-wal`,`${source.sqlite}-shm`,`${source.sqlite}-journal`,source.duckdb,`${source.duckdb}.wal`,source.unlocks,source.coverage,source.structure,
+    ...(store ? [path.dirname(store),store,`${store}-journal`,`${store}-wal`,`${store}-shm`] : [])].map(file=>{
+    try { const s=fs.statSync(file); return [file,s.size,s.mtimeMs]; } catch(e) { if((e as NodeJS.ErrnoException).code==="ENOENT") return [file]; throw e; }
+  });
+}
+
+test("real archive: contracts, units, PIT, overlays and read-only GETs", {skip:!real}, async t=>{
+  const ctx=context(t), before=trackedFiles();
+  assert.equal(marketSyncStatus(ctx).available,true);
+  assert.equal(marketSyncStatus(ctx).coverage.length,10);
+  assert.ok(marketSyncStatus(ctx).db_latest_day!>=latest);
+
+  const r=await dailyReview(ctx,{date:latest});
+  assert.equal(r.meta.resolved_date,latest);
+  closeTo(r.kpi.turnover,1586615756961.68);
+  closeTo(r.kpi.large_net,18266258011.12);
+  assert.deepEqual(new Set(r.indices.map(i=>i.code)),new Set(["399317","000001.SH","399001.SZ","399106.SZ","899050.BJ"]));
+  const sz=r.market_compare.find(x=>x.market==="SZSE")!;
+  assert.equal(sz.rep_index_code,"399106.SZ");
+  const prev=2019.98, open=2001.48, high=2031.16, low=1983.67, close=1999.07, high20=2201.91;
+  closeTo(sz.rep_index_pct,100*(close/prev-1));
+  const intraday=r.indices.find(i=>i.code===sz.rep_index_code)!.intraday;
+  closeTo(intraday.day_change_pct,100*(close/prev-1));
+  closeTo(intraday.overnight_gap_pct,100*(open/prev-1));
+  closeTo(intraday.open_to_close_pct,100*(close/open-1));
+  closeTo(intraday.amplitude_pct,100*(high-low)/prev);
+  closeTo(intraday.close_pos_pct,100*(close-low)/(high-low));
+  closeTo(intraday.drawdown_20d_pct,100*(close/high20-1));
+  const cni=r.indices.find(i=>i.code==="399317")!;
+  assert.equal(cni.open,5780.35);
+  assert.equal(cni.close,5766.33);
+  assert.equal(r.connect.rows[0]?.turnover,110450000000);
+  assert.equal(r.connect.rows[0]?.net,null);
+  assert.equal(r.connect.rows[0]?.buy_sell_status,"not_disclosed");
+  assert.equal(r.connect.rows[2]?.net,-4754000000);
+
+  const hist=await dailyReview(ctx,{date:pivot});
+  assert.equal(hist.meta.is_historical,true);
+  closeTo(hist.kpi.turnover,1318044452532.77);
+  closeTo(hist.kpi.median_pct,0.025);
+  assert.equal(hist.indices.find(i=>i.code==="000001.SH")?.close,3384.1);
+  assert.ok(hist.industry_perf.day_top.length>0);
+
+  const trends=await marketTrends(ctx,{from:"2026-11-01",to:latest,overlays:"connect,flow,mcap,events"});
+  assert.equal(trends.bars.at(-1)?.high,5839.8);
+  assert.ok(trends.bars.every(b=>b.date<=latest));
+  const previous20=trends.bars.slice(-21,-1);
+  assert.equal(previous20.length,20);
+  assert.ok(previous20.every(b=>b.turnover!==null));
+  closeTo(trends.bars.at(-1)!.turnover_ma20,previous20.reduce((s,b)=>s+b.turnover!,0)/20);
+  assert.equal(trends.overlays.connect?.north_net.at(-1),null);
+  assert.equal(trends.overlays.flow?.large_net.length,trends.bars.length);
+  assert.equal(trends.overlays.mcap?.index_base100[0],100);
+  assert.ok(Array.isArray(trends.overlays.events));
+  const auto=await marketTrends(ctx,{from:"2024-01-01",to:latest});
+  assert.equal(auto.resolved_interval,"week");
+  const wide=await marketTrends(ctx,{from:"2019-01-01",to:latest});
+  assert.equal(wide.resolved_interval,"month");
+
+  const flow=await moneyFlow(ctx,{date:latest,horizon:"next_day"});
+  closeTo(flow.kpis.total_net,3007219519.61);
+  assert.equal(flow.kpis.margin_date,"2026-12-04");
+  assert.equal(flow.kpis.margin_net,-14770750308);
+  assert.equal(flow.tiers.rows.length,4);
+  assert.equal(flow.trend_20d.length,20);
+  assert.ok(flow.correlation.points.length>0 && flow.correlation.points.every(p=>p.date<latest && !p.is_selected));
+  const industry=flow.industries[0]?.name;
+  assert.ok(industry);
+  const sector=await moneyFlow(ctx,{date:latest,industry});
+  assert.equal(sector.drilldown?.series_5d.length,5);
+  assert.ok(sector.drilldown?.top_buy.length);
+  assert.ok(sector.drilldown.top_buy.some(stock=>stock.name && stock.name!==stock.symbol));
+  const szFlow=await moneyFlow(ctx,{date:latest,market:"SZSE"});
+  assert.equal(szFlow.correlation.scatter_benchmark.code,"399001.SZ");
+  closeTo(szFlow.kpis.index_pct,100*(10599.24/10701.06-1));
+
+  const cal=macroCalendar(ctx,{month:"2026-12",pit_day:latest});
+  closeTo(cal.unlock_banner.amount_yi,4672.5005901475);
+  const january=macroCalendar(ctx,{month:"2026-01",pit_day:latest});
+  closeTo(january.unlock_banner.amount_yi,3063.23);
+  const pit=macroCalendar(ctx,{pit_day:pivot});
+  assert.equal(pit.unlock_banner.amount_yi,null);
+  assert.ok(pit.meta.gaps.length>0);
+  for(const e of [...Object.values(pit.month_days).flat(),...pit.upcoming_30d,...pit.tbd_items]) assert.ok(e.available_from && e.available_from<=pivot);
+  const snap=await agentSnapshot(ctx,{scope:"portfolio"},sig);
+  assert.equal(snap.read_only,true);
+  assert.ok(snap.portfolio && !snap.sync);
+  assert.deepEqual(fs.readdirSync(ctx.dataRoot),[]);
+  assert.deepEqual(trackedFiles(),before);
+});
+
+test("absent archive returns explicit missing-data gaps and creates nothing",async t=>{
+  const ctx=context(t);
+  useRoot(t,path.join(ctx.dataRoot,"absent"));
+  const r=await agentSnapshot(ctx,{scope:"all"},sig);
+  assert.equal(r.sync?.available,false);
+  assert.equal(r.daily_review?.kpi?.turnover,null);
+  assert.ok(r.daily_review?.meta.gaps.length);
+  assert.deepEqual(r.trends?.bars,[]);
+  assert.equal(r.money_flow?.kpis.large_net,null);
+  assert.equal(r.calendar?.unlock_banner.amount_yi,null);
+  assert.equal(triggerMarketSync(ctx,"all").accepted,false);
+  assert.deepEqual(fs.readdirSync(ctx.dataRoot),[]);
+  await assert.rejects(()=>runViewAction(ctx,"agent_snapshot",{},sig),/没有写动作/);
+});
+
+test("incremental sync is single-flight and persists per-task results without running writers",async t=>{
+  const {ctx,root,sqlite}=fixture(t,"not a real executable");
+  const other=context(t), alias=path.join(other.dataRoot,"alias");
+  fs.mkdirSync(path.join(alias,"data"),{recursive:true});
+  fs.symlinkSync(sqlite,path.join(alias,"data/market.sqlite"));
+  fs.symlinkSync(path.join(root,"stock_market"),path.join(alias,"stock_market"),"junction");
+  fs.symlinkSync(path.join(root,".venv"),path.join(alias,".venv"),"junction");
+  const d=new LegacyData(ctx);
+  assert.deepEqual(d.all("CREATE TABLE should_not_write (x)"),[]);
+  assert.match(d.gaps.join(" "),/查询不可用/);
+  d.close();
+
+  let release!: (r:ProcessResult)=>void;
+  const barrier=new Promise<ProcessResult>(resolve=>{release=resolve;});
+  const calls:string[][]=[];
+  const ok={code:0,stdout:"archived",stderr:"",timedOut:false};
+  const runner=async(file:string,args:string[],options:{cwd:string})=>{
+    assert.equal(file,path.join(root,".venv/bin/python"));
+    assert.equal(options.cwd,root);
+    calls.push(args);
+    if(calls.length===1) return barrier;
+    return calls.length===2 ? {...ok,code:2,stderr:"mock failure"} : ok;
+  };
+  const now=new Date("2026-12-07T08:00:00Z");
+  const first=triggerMarketSync(ctx,"market_close",{runner,now,scheduledDay:latest});
+  assert.equal(first.accepted,true);
+  assert.equal(first.status.running,true);
+  assert.equal(marketSyncStatus(ctx).current_scope,"market_close");
+  assert.equal(triggerMarketSync(other,"post_disclosure",{runner,now}).already_running,true);
+  process.env.VRA_LEGACY_STOCK_ROOT=alias;
+  try {
+    assert.equal(marketSyncStatus(other).current_scope,"market_close");
+    assert.equal(triggerMarketSync(other,"post_disclosure",{runner,now}).already_running,true);
+  } finally { process.env.VRA_LEGACY_STOCK_ROOT=root; }
+  release(ok);
+  for(let i=0;i<100 && marketSyncStatus(ctx).running;i++) await delay(10);
+  assert.deepEqual(calls[0]?.slice(-2),[latest,"2026-12-05"]);
+  assert.equal(calls.length,4);
+  const after=marketSyncStatus(ctx);
+  assert.equal(after.running,false);
+  assert.equal(after.last_run_at,now.toISOString());
+  assert.match(after.last_error ?? "",/宽度/);
+  assert.equal(after.last_ok_at,null);
+  assert.deepEqual(after.tasks.map(x=>x.status),["ok","failed","ok","ok"]);
+  assert.deepEqual(fs.readdirSync(path.join(root,"data/.vra-sync")),["market.sqlite.state.sqlite"]);
+  assert.deepEqual(fs.readdirSync(ctx.dataRoot),["fixture"]);
+
+  calls.length=0;
+  const next=triggerMarketSync(ctx,"post_disclosure",{runner:async(_file,args)=>{calls.push(args);return ok;},now:new Date("2026-12-07T00:30:00Z"),scheduledDay:latest});
+  assert.equal(next.accepted,true);
+  for(let i=0;i<100 && marketSyncStatus(ctx).running;i++) await delay(10);
+  assert.equal(marketSyncStatus(ctx).last_error,null);
+  assert.ok(marketSyncStatus(ctx).last_ok_at);
+  assert.equal(calls[1]?.at(-1),"2026-12-04");
+  assert.deepEqual(calls[2]?.slice(-3),["--as-of",latest,"--no-render"]);
+
+  // Exit 3 means a confirmed non-session, not a successful refresh.
+  const lastOk=marketSyncStatus(ctx).last_ok_at;
+  calls.length=0;
+  const skipped=triggerMarketSync(ctx,"market_close",{runner:async(_file,args)=>{calls.push(args);return {...ok,code:3};},now});
+  assert.equal(skipped.accepted,true);
+  for(let i=0;i<100 && marketSyncStatus(ctx).running;i++) await delay(10);
+  assert.equal(calls.length,1);
+  assert.equal(marketSyncStatus(ctx).last_ok_at,lastOk);
+  assert.deepEqual(marketSyncStatus(ctx).tasks.map(x=>x.status),["skipped","skipped","skipped","skipped"]);
+  assert.deepEqual(fs.readdirSync(path.join(root,"data/.vra-sync")),["market.sqlite.state.sqlite"]);
+  assert.deepEqual(fs.readdirSync(ctx.dataRoot),["fixture"]);
+});
+
+test("dead owner cannot be reclaimed while an orphaned writer group is alive",{skip:process.platform==="win32"},async t=>{
+  const {ctx,root,sqlite}=fixture(t,"unused");
+  const store=path.join(root,"data/.vra-sync/market.sqlite.state.sqlite"), mark=path.join(root,"group");
+  const source=`import { claimSync } from ${JSON.stringify(new URL("../src/finance/legacy/sync_lock.ts",import.meta.url).href)};
+    import { runProcess } from ${JSON.stringify(new URL("../src/finance/legacy/db.ts",import.meta.url).href)};
+    import fs from 'node:fs';
+    const lease=claimSync(${JSON.stringify(store)},()=>({current_scope:'market_close'}));
+    let group;
+    const result=await runProcess('/bin/sh',['-c','sleep 20 </dev/null >/dev/null 2>&1 &'],{
+      cwd:${JSON.stringify(root)},timeout:5000,recordWorker(pid){lease.recordWorker(pid);group=pid;}
+    });
+    if(result.code!==0) throw Error(JSON.stringify(result));
+    fs.writeFileSync(${JSON.stringify(mark)},String(group));
+    setInterval(()=>{},1000);`;
+  const owner=spawn(process.execPath,["--input-type=module","-e",source],{stdio:"inherit"});
+  const exit=once(owner,"exit");
+  let group=0;
+  try {
+    await until(()=>fs.existsSync(mark),"fixture writer did not exit its leader");
+    group=Number(fs.readFileSync(mark,"utf8"));
+    assert.ok(group<0 && processAlive(group));
+    assert.equal(processAlive(-group),false,"group leader already exited");
+    owner.kill("SIGKILL");
+    await exit;
+    assert.equal(processAlive(owner.pid!),false);
+    assert.equal(marketSyncStatus(ctx).running,true);
+    assert.equal(claimSync(store,()=>({})),null);
+    assert.equal(triggerMarketSync({ ...ctx,dataRoot:path.join(root,"other") },"all").already_running,true);
+    process.kill(group,"SIGKILL");
+    await until(()=>!processAlive(group),"orphaned worker group did not drain");
+    const competitor=`import { claimSync } from ${JSON.stringify(new URL("../src/finance/legacy/sync_lock.ts",import.meta.url).href)};
+      process.on('message',msg=>{
+        if(msg==='start') {
+          const lease=claimSync(${JSON.stringify(store)},()=>({}));
+          process.send(Boolean(lease));
+          process.once('message',()=>{lease?.finish({});process.disconnect();});
+        }
+      });`;
+    const contenders=Array.from({length:2},()=>spawn(process.execPath,["--input-type=module","-e",competitor],{stdio:["ignore","inherit","inherit","ipc"]}));
+    const exits=contenders.map(child=>once(child,"exit"));
+    try {
+      const results=contenders.map((child,i)=>Promise.race([once(child,"message"),exits[i]!.then(()=>assert.fail("claimant exited before reporting"))]));
+      contenders.forEach(child=>child.send("start"));
+      assert.deepEqual((await Promise.all(results.map(async r=>(await r)[0]))).sort(),[false,true],"exactly one claimant may reap the stale lease");
+      contenders.forEach(child=>child.send("finish"));
+      assert.deepEqual(await Promise.all(exits),[[0,null],[0,null]]);
+    } finally {
+      contenders.forEach(child=>{if(child.exitCode===null && child.signalCode===null) child.kill("SIGKILL");});
+      await Promise.all(exits);
+    }
+    assert.equal(marketSyncStatus(ctx).running,false);
+    assert.ok(fs.existsSync(sqlite));
+  } finally {
+    if (group && processAlive(group)) process.kill(group,"SIGKILL");
+    if (owner.exitCode===null && owner.signalCode===null) owner.kill("SIGKILL");
+    await exit;
+  }
+});
+
+test("legacy responses normalize persisted tasks and nullable event fields to the wire contract",async t=>{
+  const {ctx,sqlite}=fixture(t,"#!/bin/sh\nexit 0\n");
+  const lease=claimSync(syncStore(sqlite)!,()=>({}))!;
+  lease.finish({running:true,tasks:[
+    {id:"disclosure",label:"披露",status:"running",started_at:"2026-12-07T10:00:00Z"},
+    {id:"invalid",label:"无效状态",status:"not_in_contract"},
+  ]});
+  const status=marketSyncStatus(ctx);
+  assert.deepEqual(status.tasks,[{id:"disclosure",label:"披露",status:"failed",started_at:"2026-12-07T10:00:00Z",
+    finished_at:null,exit_code:null,summary:"上一进程中断"}]);
+  assert.ok(status.gaps.includes("同步状态包含无法读取的任务记录"));
+
+  const db=new DatabaseSync(sqlite);
+  try {
+    db.exec(`CREATE TABLE source_snapshot(snapshot_id,source_url);
+      CREATE TABLE event_market(event_id,calendar_code,reaction_date,reaction_phase);
+      CREATE TABLE market_event(event_id,title,category,issuer,summary,published_local_date,published_at_utc,effective_date,snapshot_id);
+      INSERT INTO market_event VALUES(1,'公告','规则','交易所','','2026-12-04',NULL,NULL,NULL),
+        (2,NULL,'规则','交易所','','2026-12-04',NULL,NULL,NULL);`);
+  } finally { db.close(); }
+  const review=await dailyReview(ctx,{date:"2026-12-04"});
+  assert.deepEqual(review.style_compare.rows.map(x=>x.key),["HS300","CSI1000","SPREAD"]);
+  assert.deepEqual(review.events.slots.find(x=>x.slot==="unverified")?.items,[{event_id:1,title:"公告",category:"规则",issuer:"交易所",
+    summary:"",published_local_date:"2026-12-04",published_at_utc:null,effective_date:null,reaction_date:null,reaction_phase:"uncertain",source_url:null}]);
+  assert.ok(review.meta.gaps.includes("部分公告的必填字段无法读取"));
+});
+
+test("HTTP accepts immediately; all three scheduled slots wait, fail truthfully and retry without blocking the five existing jobs",{skip:process.platform==="win32"},async t=>{
+  const {ctx,root}=fixture(t,`#!/bin/sh
+while [ -f hold ]; do sleep 0.02; done
+if [ -f fail ]; then exit 2; fi
+printf '%s\\n' done
+`);
+  const store=path.join(root,"data/.vra-sync/market.sqlite.state.sqlite");
+  const hold=()=>fs.writeFileSync(path.join(root,"hold"),""), release=()=>fs.unlinkSync(path.join(root,"hold"));
+  const token="test-local-api-token-not-a-credential";
+  const server=createApiServer(ctx,{token}).listen(0,"127.0.0.1");
+  t.after(()=>new Promise<void>((resolve,reject)=>server.close(e=>e ? reject(e) : resolve())));
+  await once(server,"listening");
+  const port=(server.address() as AddressInfo).port;
+  hold();
+  try {
+    const res=await fetch(`http://127.0.0.1:${port}/view/market_sync`,{
+      method:"POST",headers:{Authorization:`Bearer ${token}`,"Content-Type":"application/json"},
+      body:JSON.stringify({scope:"post_disclosure"}),signal:AbortSignal.timeout(3000),
+    });
+    assert.equal(res.status,200,await res.clone().text());
+    const httpResult=await res.json();
+    assert.equal(httpResult.accepted,true);
+    assert.equal(httpResult.status.running,true);
+    assert.equal(marketSyncStatus(ctx).last_ok_at,null);
+    assert.equal(marketSyncStatus(ctx).running,true);
+  } finally { release(); }
+  await until(()=>!marketSyncStatus(ctx).running,"HTTP fixture did not complete");
+
+  const originals=FINANCE_SCHEDULE.jobs.filter(j=>!j.id.startsWith("legacy_sync_"));
+  const slots=FINANCE_SCHEDULE.jobs.filter(j=>j.id.startsWith("legacy_sync_"));
+  assert.equal(originals.length,5);
+  assert.equal(slots.length,3);
+  const ran:string[]=[];
+  const def:ScheduleDef={...FINANCE_SCHEDULE,beat:undefined,gate:async()=>({status:"open"}),
+    jobs:[...slots,...originals.map(j=>({...j,run:async()=>{ran.push(j.id);return {messages:[]};}}))]};
+  const overview=(id:string)=>notifyOverview(ctx,{def}).jobs.find(j=>j.id===id)!;
+  let minute=0;
+  const nextTick=()=>tick(ctx,{def,now:new Date(Date.UTC(2026,11,7,10,31+10*minute++))});
+  for (const [i,job] of slots.entries()) {
+    // Keep later slots disabled in the test until their turn; test the real callbacks in order.
+    def.jobs=[...slots.slice(0,i+1),...def.jobs.filter(j=>!j.background)];
+    const busy=claimSync(store,previous=>previous)!;
+    try {
+      const report=await nextTick();
+      assert.equal(report.ran.find(j=>j.id===job.id)?.status,"running");
+      await until(()=>overview(job.id).status==="blocked","busy slot was not deferred");
+      assert.equal(overview(job.id).last_day,null);
+    } finally {
+      busy.finish({});
+    }
+    fs.writeFileSync(path.join(root,"fail"),"");
+    hold();
+    try {
+      await nextTick();
+      await until(()=>marketSyncStatus(ctx).running,"slot did not start its held writer");
+      assert.equal(overview(job.id).status,"running");
+      assert.equal(overview(job.id).last_day,null);
+      assert.deepEqual(ran,originals.map(j=>j.id));
+      if (i===0) {
+        const peer=spawnSync(process.execPath,["--input-type=module","-e",`
+          import { notifyOverview,tick } from ${JSON.stringify(new URL("../src/notify.ts",import.meta.url).href)};
+          import { FINANCE_SCHEDULE } from ${JSON.stringify(new URL("../src/finance/schedule.ts",import.meta.url).href)};
+          const ctx=${JSON.stringify(ctx)}, id=${JSON.stringify(job.id)}, def={...FINANCE_SCHEDULE,beat:undefined,jobs:FINANCE_SCHEDULE.jobs.filter(j=>j.background)};
+          console.log(JSON.stringify({ overview:notifyOverview(ctx,{def}).jobs.find(j=>j.id===id),report:await tick(ctx,{def,now:new Date('2026-12-07T10:42:00Z')}) }));
+        `],{encoding:"utf8",timeout:3000});
+        assert.equal(peer.status,0,peer.stderr);
+        const cross=JSON.parse(peer.stdout);
+        assert.equal(cross.overview.status,"running");
+        assert.deepEqual(cross.report.due,[],"another tick must not claim any job in the active lane");
+      }
+    } finally { release(); }
+    await until(()=>overview(job.id).status==="failed","writer failure not propagated");
+    assert.match(overview(job.id).note ?? "",/第 1 次失败/);
+    assert.equal(overview(job.id).last_day,null);
+    fs.unlinkSync(path.join(root,"fail"));
+    await nextTick();
+    await until(()=>overview(job.id).status==="ok","slot did not succeed on retry");
+    assert.equal(overview(job.id).last_day,latest);
+  }
+  assert.equal((await nextTick()).due.length,0);
+});
+
+test("calendar PIT returns only revisions and unlock snapshots visible on the cutoff",t=>{
+  const ctx=context(t), root=path.join(ctx.dataRoot,"fixture");
+  useRoot(t,root);
+  fs.mkdirSync(path.join(root,"data"),{recursive:true});
+  fs.writeFileSync(path.join(root,"data/calendar-unlocks.json"),JSON.stringify({
+    "2025-06-08":{"2025-06":50e10}, "2025-06-04":{"2025-06":20e10}, "2025-06-05":{"2025-07":30e10},
+    "2025-06-07":{"2025-07":40e10}, "2025-06-06":{"2025-06":null},
+  }));
+  const db=new DatabaseSync(path.join(root,"data/market.sqlite"));
+  db.exec(`CREATE TABLE event_calendar_entry(event_key,event_group,calendar_date,kind,issuer,content);
+    CREATE TABLE event_calendar_revision(event_key,observed,known_day,source,payload);
+    CREATE TABLE event_calendar_meta(key,value);
+    CREATE TABLE event_calendar_check(source,checked,note);`);
+  const insert=db.prepare("INSERT INTO event_calendar_revision VALUES(?,?,?,?,?)");
+  const first={day:pivot,title:"First release",country:"中国",url:"https://www.example.org/first"};
+  const future={...first,title:"Future enrichment"};
+  insert.run("changed","2025-06-05T10:00:00Z",pivot,"fixture",JSON.stringify(first));
+  insert.run("changed","2025-06-05T17:00:00Z",pivot,"fixture",JSON.stringify(future)); // 01:00 Beijing next day
+  insert.run("notvisible","2025-06-09T10:00:00Z",pivot,"fixture",JSON.stringify({...first,localDate:pivot,precision:"local-date",country:"美国"}));
+  insert.run("test-host","2025-06-05T10:00:00Z",pivot,"fixture",JSON.stringify({...first,url:"https://blsmon1.bls.gov/event"}));
+  db.prepare("INSERT INTO event_calendar_entry VALUES(?,?,?,?,?,?)").run("changed","",pivot,"","",JSON.stringify(future));
+  db.close();
+  const r=macroCalendar(ctx,{pit_day:pivot});
+  assert.deepEqual(r.month_days[pivot]?.map(e=>e.title),["First release"]);
+  assert.equal(r.month_days[pivot]?.[0]?.revisions.length,1);
+  assert.equal(r.unlock_banner.snapshot_date,"2025-06-05");
+  assert.equal(r.unlock_banner.amount_yi,20);
+  const withdrawn=macroCalendar(ctx,{month:"2025-06",pit_day:"2025-06-07"});
+  assert.equal(withdrawn.unlock_banner.snapshot_date,"2025-06-07");
+  assert.equal(withdrawn.unlock_banner.amount_yi,null);
+  assert.equal(macroCalendar(ctx,{month:"2025-06",pit_day:"2025-06-08"}).unlock_banner.amount_yi,50);
+});
+
+test("snapshot HTTP requires direct loopback Bearer and is not a built-in tool",async t=>{
+  const ctx=context(t);
+  useRoot(t,path.join(ctx.dataRoot,"absent"));
+  const token="test-local-api-token-not-a-credential", bearer={Authorization:`Bearer ${token}`};
+  const server=createApiServer(ctx,{token}).listen(0,"127.0.0.1");
+  t.after(()=>new Promise<void>((resolve,reject)=>server.close(e=>e ? reject(e) : resolve())));
+  await once(server,"listening");
+  const port=(server.address() as AddressInfo).port, route="/view/agent_snapshot?scope=portfolio";
+  const request=(headers:http.OutgoingHttpHeaders={},method="GET",path=route)=>new Promise<{status:number;body:string;headers:http.IncomingHttpHeaders}>((resolve,reject)=>{
+    const req=http.request({hostname:"127.0.0.1",port,path,headers,method},res=>{
+      let body=""; res.setEncoding("utf8").on("data",s=>body+=s).on("end",()=>resolve({status:res.statusCode!,body,headers:res.headers}));
+    });
+    req.once("error",reject);
+    req.end();
+  });
+  const result=await request(bearer);
+  assert.equal(result.status,200);
+  assert.equal(result.headers["cache-control"],"no-store");
+  assert.ok(JSON.parse(result.body).portfolio);
+  assert.equal((await request()).status,401);
+  assert.equal((await request({Cookie:`${API_COOKIE}=${token}`})).status,401);
+  assert.equal((await request({Authorization:"Bearer incorrect"})).status,401);
+  // Proxy traffic is never direct, even with an otherwise valid loopback authority.
+  const proxied=await request({...bearer,Via:"1.1 vra-ui"});
+  assert.equal(proxied.status,403);
+  assert.deepEqual(JSON.parse(proxied.body),{error:"local_direct_required"});
+  assert.equal((await request({...bearer,Host:"127.0.0.1:1"})).status,403);
+  assert.equal((await request({...bearer,Origin:"http://127.0.0.1:1"})).status,403);
+  assert.equal((await request({...bearer,Forwarded:"for=192.0.2.10"})).status,403);
+  assert.equal((await request({...bearer,"X-Forwarded-Host":"ui.example.test"})).status,403);
+  const fetchResult=await fetch(`http://127.0.0.1:${port}${route}`,{headers:bearer});
+  assert.equal(fetchResult.status,200);
+  assert.equal((await fetchResult.json()).read_only,true);
+  assert.equal((await request({...bearer,"Content-Type":"application/json"},"POST")).status,400);
+  await assert.rejects(runView(ctx,"agent_snapshot",{scope:"portfolio"},sig),/仅允许本机直连/);
+  const index=await request(bearer,"GET","/tools");
+  assert.equal(index.status,200);
+  assert.doesNotMatch(index.body,/agent_snapshot/);
+  assert.ok(assistantTools(ctx).every(tool=>tool.name!=="agent_snapshot"));
+  assert.deepEqual(fs.readdirSync(ctx.dataRoot),[]);
+
+  const symbol="600519", start="2025-06-04", end="2025-06-05";
+  ledgerInsertMany(ctx,{kind:"trade",records:[
+    {symbol,type:"buy",date:start,shares:100,price:10,fee:5},
+    {symbol,type:"sell",date:end,shares:100,price:11,fee:5},
+  ]});
+  async function readonlyPortfolio() {
+    const before=tree(ctx.dataRoot), res=await request(bearer);
+    assert.equal(res.status,200);
+    assert.deepEqual(tree(ctx.dataRoot),before);
+    const {journal}=JSON.parse(res.body).portfolio;
+    assert.ok(journal?.available && journal.inbox?.available,JSON.stringify(journal));
+    return journal.inbox;
+  }
+  assert.equal((await readonlyPortfolio()).excursion_skipped,1);
+  assert.equal(fs.existsSync(path.join(ctx.dataRoot,"mcp")),false);
+  const endpoint="tx_kline", out_dir=path.join(ctx.dataRoot,"mcp","preseeded"), raw_ref="raw/extracted_kline.json";
+  fs.mkdirSync(path.join(out_dir,"raw"),{recursive:true});
+  fs.writeFileSync(path.join(out_dir,raw_ref),JSON.stringify({rows:[{date:start,high:11,low:9},{date:end,high:13,low:10}]}));
+  writeSnapshot(ctx.dataRoot,snapshotKey(endpoint,symbol,{period:"day",adjust:"",start,end}),{endpoint,symbol},
+    {envelope:{evidence:[{raw_ref}]},out_dir},()=>true);
+  const hit=await readonlyPortfolio();
+  assert.equal(hit.excursion_skipped,0);
+  assert.equal(hit.excursion_available,true);
+  assert.equal(fs.existsSync(path.join(ctx.dataRoot,"mcp/default")),false);
+});
+
+test("legacy routes and the three Beijing-time slots are registered",()=>{
+  const ids=new Set(listViews().map(v=>v.id));
+  for(const id of ["market_sync","daily_review_legacy","market_trends","money_flow","macro_calendar","agent_snapshot"]) assert.ok(ids.has(id),id);
+  assert.deepEqual(FINANCE_SCHEDULE.jobs.filter(j=>j.id.startsWith("legacy_sync")).map(j=>[j.id,j.at,j.defaultEnabled]),[
+    ["legacy_sync_disclosure_am","08:30",true],["legacy_sync_close","16:00",true],["legacy_sync_disclosure_pm","18:30",true],
+  ]);
+});

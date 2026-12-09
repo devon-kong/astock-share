@@ -1,42 +1,51 @@
 import { useEffect, useRef, useState } from "react";
 import * as echarts from "echarts/core";
-import { LineChart, BarChart, HeatmapChart, CandlestickChart } from "echarts/charts";
+import { LineChart, BarChart, HeatmapChart, CandlestickChart, ScatterChart } from "echarts/charts";
 import {
-  GridComponent, TooltipComponent, LegendComponent, MarkLineComponent,
+  GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, MarkPointComponent, AxisPointerComponent, GraphicComponent,
   VisualMapContinuousComponent, DataZoomInsideComponent, DataZoomSliderComponent,
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 
-// 按需注册：全量 echarts 约 1MB，这里只打包用到的折线 / 柱状 / 热力图 / K 线与基础组件。
-// 热力图要配连续型 visualMap；长序列（回测净值、K 线）要配缩放条。
+// 按需注册：全量 echarts 约 1MB，这里只打包用到的折线 / 柱状 / 散点 / 热力图 / K 线与基础组件。
+// 热力图要配连续型 visualMap；长序列（回测净值、K 线）要配缩放条与多图联动指针。
 echarts.use([
-  LineChart, BarChart, HeatmapChart, CandlestickChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent,
+  LineChart, BarChart, HeatmapChart, ScatterChart, CandlestickChart, GridComponent, TooltipComponent, LegendComponent, MarkLineComponent, MarkPointComponent, AxisPointerComponent, GraphicComponent,
   VisualMapContinuousComponent, DataZoomInsideComponent, DataZoomSliderComponent, CanvasRenderer,
 ]);
 
 interface Props {
   option: echarts.EChartsCoreOption;
   height?: number;
+  onClick?: (params: unknown) => void;
 }
 
 // 轻量 ECharts 容器：初始化 / 跟随窗口 resize / 卸载时 dispose。
 // 主题策略：容器本身不感知亮暗色。调用方要么在 option 里用两种模式都可读的颜色，
 // 要么像回测图表那样读 CSS 颜色令牌、主题切换时重算 option。
-export function EChart({ option, height = 300 }: Props) {
+export function EChart({ option, height = 300, onClick }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const inst = useRef<echarts.ECharts | null>(null);
+  const clickRef = useRef(onClick);
+  clickRef.current = onClick;
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     if (!ref.current) return;
-    inst.current = echarts.init(ref.current);
+    const chart = echarts.init(ref.current);
+    inst.current = chart;
+    const handleClick = (params: unknown) => {
+      clickRef.current?.(params);
+    };
+    chart.on("click", handleClick);
     // ResizeObserver 而非 window.resize：侧栏收起/展开改变容器宽度时
     // 并不触发窗口 resize 事件，只监听 window 会让图表保持旧尺寸被裁切
     const ro = new ResizeObserver(() => inst.current?.resize());
     ro.observe(ref.current);
     return () => {
+      chart.off("click", handleClick);
       ro.disconnect();
-      inst.current?.dispose();
+      chart.dispose();
       inst.current = null;
     };
   }, []);

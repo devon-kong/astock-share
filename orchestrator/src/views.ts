@@ -14,6 +14,8 @@ import { ServiceError, type ServiceContext } from "./service.ts";
 export interface ViewDef {
   id: string;
   label: string;
+  /** Only a direct loopback API caller presenting the Bearer token may read this view. */
+  localOnly?: boolean;
   run(ctx: ServiceContext, query: Record<string, string>, signal: AbortSignal): Promise<unknown>;
   act?(ctx: ServiceContext, body: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
 }
@@ -22,6 +24,7 @@ const views = new Map<string, ViewDef>();
 
 export function registerView(def: ViewDef): void {
   if (!/^[a-z][a-z0-9_-]{0,39}$/.test(def.id)) throw new Error(`视图名不合法:${def.id}`);
+  if (def.localOnly && def.act) throw new Error(`本机只读视图不能注册写动作:${def.id}`);
   const prev = views.get(def.id);
   // 同一个定义重复登记(模块被多处导入)无害;两个不同的定义抢一个名字是写错了
   if (prev && prev !== def) throw new Error(`视图重复注册:${def.id}`);
@@ -32,9 +35,14 @@ export function listViews(): { id: string; label: string }[] {
   return [...views.values()].map((v) => ({ id: v.id, label: v.label }));
 }
 
-export async function runView(ctx: ServiceContext, id: string, query: Record<string, string>, signal: AbortSignal): Promise<unknown> {
+export function isLocalOnlyView(id: string): boolean {
+  return views.get(id)?.localOnly === true;
+}
+
+export async function runView(ctx: ServiceContext, id: string, query: Record<string, string>, signal: AbortSignal, directBearer = false): Promise<unknown> {
   const v = views.get(id);
   if (!v) throw new ServiceError("not_found", `没有这个视图:${id}`);
+  if (v.localOnly && !directBearer) throw new ServiceError("forbidden", "此视图仅允许本机直连 API");
   return v.run(ctx, query, signal);
 }
 

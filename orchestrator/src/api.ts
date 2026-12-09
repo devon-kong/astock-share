@@ -23,7 +23,7 @@ import { NOFOLLOW_FLAG, restrictPrivateFile } from "./fsutil.ts";
 import { resumeUnifiedTask, runUnifiedTask } from "./task_service.ts";
 import { deepTargetResolverFor } from "./deep_target_registry.ts";
 import { notifyAction, notifyOverview, startScheduler } from "./notify.ts";
-import { runView, runViewAction } from "./views.ts";
+import { isLocalOnlyView, runView, runViewAction } from "./views.ts";
 
 
 // **composition root**:插件在入口注册,Core 模块一律不 import 它
@@ -136,6 +136,17 @@ function crossSiteReject(req: http.IncomingMessage): { code: number; error: stri
   if (sfs && sfs !== "same-origin" && sfs !== "none") return { code: 403, error: "forbidden_cross_site" };
   if (req.method === "POST" && !String(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return { code: 415, error: "content_type_must_be_json" };
   return null;
+}
+
+function isDirectLoopback(req: http.IncomingMessage): boolean {
+  const loopback = (addr: string | undefined) => addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+  if (!loopback(req.socket.localAddress) || !loopback(req.socket.remoteAddress) || !req.url?.startsWith("/")) return false;
+  const port = req.socket.localPort;
+  if (!port || !["127.0.0.1", "localhost", "[::1]"].some(h => req.headers.host?.toLowerCase() === `${h}:${port}`)) return false;
+  // The bundled UI proxy stamps Via even in local mode. A loopback socket alone
+  // does not establish a direct connection when a proxy can inject Bearer credentials.
+  return !Object.keys(req.headers).some(h => h === "origin" || h === "referer" || h === "via" ||
+    h === "forwarded" || h === "x-real-ip" || h.startsWith("x-forwarded-"));
 }
 
 const esc = (s: unknown) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -394,7 +405,9 @@ export function createApiServer(ctx: ServiceContext, opts: { token: string; cook
 
       // ---- 垂类视图(views.ts):按名字要一屏整理好的只读数据 ----
       if (req.method === "GET" && parts[0] === "view" && parts[1] && parts.length === 2) {
-        return await withRequestAbort(req, res, async (signal) => send(res, 200, await runView(ctx, parts[1], q, signal)));
+        const localOnly = isLocalOnlyView(parts[1]);
+        if (localOnly && (!bearerOk || !isDirectLoopback(req))) return send(res, 403, { error: "local_direct_required" });
+        return await withRequestAbort(req, res, async (signal) => send(res, 200, await runView(ctx, parts[1], q, signal, localOnly)));
       }
       if (req.method === "POST" && parts[0] === "view" && parts[1] && parts.length === 2) {
         const b = await readBody(req);
