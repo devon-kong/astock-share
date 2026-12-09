@@ -50,6 +50,17 @@ export function marketSyncStatus(ctx: ServiceContext, includeCoverage = true) {
 
 // Reuse the verified legacy writers but limit writes to missing/recent sessions; the `full` CLI traverses the whole archive.
 const marketClose = readFileSync(new URL("./market_close.py", import.meta.url), "utf8");
+const closeMetrics = readFileSync(new URL("./close_metrics.py", import.meta.url), "utf8");
+function withCloseFallback(primary: string, kind: "structure" | "funds") {
+  return `import sys
+try:
+    exec(${JSON.stringify(primary)})
+except Exception as primary_error:
+    helpers = {"__name__": "close_metrics"}
+    exec(${JSON.stringify(closeMetrics)}, helpers)
+    helpers["collect"]("${kind}", sys.argv[-1])
+    raise RuntimeError("当日市场汇总已补齐，完整行业归档仍有缺口") from primary_error`;
+}
 const financeCode = `
 import sys
 from stock_market.money_flow import financing,connect_db,ROOT
@@ -69,9 +80,9 @@ function taskPlan(scope: SyncScope, closeDay: string, latest: string | null, asO
   const close = [
     cmd("market_prices","指数、成交额和市值",["-c",marketClose,closeDay,start],8),
     cmd("daily_breadth","三所市场宽度",["-m","stock_market.daily_breadth",closeDay,"--apply"],5),
-    cmd("daily_structure","市场结构与风格",["-m","stock_market.daily_structure",closeDay],5),
+    cmd("daily_structure","市场结构与风格",["-c",withCloseFallback("import runpy; runpy.run_module('stock_market.daily_structure', run_name='__main__')","structure"),closeDay],5),
     // The CLI always invokes financing; use its public helpers for a close-only run.
-    cmd("stock_flow","新浪四档和行业资金",["-c",`import sys\nfrom datetime import datetime\nfrom zoneinfo import ZoneInfo\nfrom stock_market.money_flow import ROOT,connect_db,capture,ingest\nstart,end=sys.argv[1:3]\nwith connect_db(ROOT/'data/market.sqlite') as db:\n    now=datetime.now(ZoneInfo('Asia/Shanghai'))\n    if now.date().isoformat()==end and now.hour>=15:\n        capture(db,start,end)\n    ingest(db,start,end)\nprint('四档资金与行业归档完成',end)`,since(flowLatest),closeDay],9),
+    cmd("stock_flow","新浪四档和行业资金",["-c",withCloseFallback(`import sys\nfrom datetime import datetime\nfrom zoneinfo import ZoneInfo\nfrom stock_market.money_flow import ROOT,connect_db,capture,ingest\nstart,end=sys.argv[1:3]\nwith connect_db(ROOT/'data/market.sqlite') as db:\n    now=datetime.now(ZoneInfo('Asia/Shanghai'))\n    if now.date().isoformat()==end and now.hour>=15:\n        capture(db,start,end)\n    ingest(db,start,end)\nprint('四档资金与行业归档完成',end)`,"funds"),since(flowLatest),closeDay],9),
   ];
   const disclosure = [
     cmd("margin","融资买入与净买入",["-c",financeCode,shiftDay(disclosureDay,-10),disclosureDay],6),

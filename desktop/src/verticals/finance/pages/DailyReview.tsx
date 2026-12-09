@@ -674,12 +674,12 @@ export function DailyReview() {
             tip="全市场沪深有效个股涨跌幅中位数，以及涨超 3% / 跌超 3% 的家数占比，反映多数个股的真实体感。"
             v={<span className={pctColor(legKpi?.median_pct)}>{pctText(legKpi?.median_pct)}</span>}
             sub={
-              legKpi ? (
+              legKpi && (legKpi.above3_pct != null || legKpi.below3_pct != null) ? (
                 <>
                   涨&gt;3% <span className="text-danger">{legKpi.above3_pct != null ? `${legKpi.above3_pct.toFixed(1)}%` : "—"}</span> · 跌&gt;3%{" "}
                   <span className="text-success">{legKpi.below3_pct != null ? `${legKpi.below3_pct.toFixed(1)}%` : "—"}</span>
                 </>
-              ) : legacyLoading ? "加载中" : "没取到"
+              ) : legacyLoading ? "加载中" : market === "BSE" ? "沪深分布不含北交所" : "该日沪深个股分布尚未核齐"
             }
           />
 
@@ -689,24 +689,24 @@ export function DailyReview() {
             tip="沪深300 涨跌幅减去中证1000 涨跌幅（百分点）：正值表示大盘相对占优，负值表示中小盘相对占优。"
             v={<span className={pctColor(legKpi?.style_spread_1d_pp)}>{ppText(legKpi?.style_spread_1d_pp)}</span>}
             sub={
-              legKpi ? (
+              legKpi?.style_spread_5d_pp != null ? (
                 <>近 5 日累计差 <span className={pctColor(legKpi.style_spread_5d_pp)}>{ppText(legKpi.style_spread_5d_pp)}</span></>
-              ) : legacyLoading ? "加载中" : "没取到"
+              ) : legacyLoading ? "加载中" : "近 5 日指数收盘数据尚未核齐"
             }
           />
 
           {/* 新增卡 C：全市场大单/全单净流入 */}
           <Stat
             k={`大单 / 全单净流入${legacySuffix}`}
-            tip="大单净流入 = 超大单净流入 + 大单净流入（新浪四档资金口径），反映大额成交净方向。"
+            tip={legKpi?.flow_note ?? "大单净流入 = 新浪超大单净流入 + 大单净流入。"}
             v={<span className={pctColor(legKpi?.large_net)}>{signedYi(legKpi?.large_net)}</span>}
             sub={
-              legKpi ? (
+              legKpi && (legKpi.large_net != null || legKpi.total_net != null) ? (
                 <>
-                  占成交额 {legKpi.large_net_ratio_pct != null ? `${legKpi.large_net_ratio_pct.toFixed(2)}%` : "—"} · 全单{" "}
+                  新浪四档 · 占成交额 {legKpi.large_net_ratio_pct != null ? `${legKpi.large_net_ratio_pct.toFixed(2)}%` : "—"} · 全单{" "}
                   <span className={pctColor(legKpi.total_net)}>{signedYi(legKpi.total_net)}</span>
                 </>
-              ) : legacyLoading ? "加载中" : "没取到"
+              ) : legacyLoading ? "加载中" : "该日新浪分档资金尚未核齐"
             }
           />
 

@@ -288,7 +288,7 @@ export function LiveTab({ refreshNonce = 0 }: { refreshNonce?: number }) {
     suggestions: ["昨日涨停的票今天整体强不强", "这些异动集中在哪些题材", "自选里有没有跟着梯队走弱的"],
   } : null);
   if (!data) {
-    if (!live) return <div className="glass p-6"><p role="status" className="text-sm text-muted-foreground">页面在后台,先不取行情;切回来就开始取。</p></div>;
+    if (!live) return <>{close}<div className="glass p-6"><p role="status" className="text-sm text-muted-foreground">页面在后台,先不取行情;切回来就开始取。</p></div></>;
     return error
       ? <>{close}<div className="glass p-6"><p role="status" className="text-sm text-muted-foreground">实时动态这次没取到:{error}。稍后自动重试。</p></div></>
       : <>{close}<div className="glass flex min-h-[10rem] items-center justify-center p-6"><p role="status" className="text-sm text-muted-foreground">实时动态加载中…第一次要取名单和几百只票的行情,稍等几秒</p></div></>;

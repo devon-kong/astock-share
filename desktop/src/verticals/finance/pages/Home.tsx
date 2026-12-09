@@ -14,6 +14,11 @@ export function Home() {
   return (
     <div>
       <h1 className="sr-only">{PRODUCT_NAME} 研究工作台</h1>
+      <nav aria-label="盘前核对" className="mb-3 flex flex-wrap items-center gap-3 text-sm">
+        <Link className="text-primary hover:underline" to="/calendar">今日事件</Link>
+        <Link className="text-primary hover:underline" to="/inbox">查看提醒</Link>
+        <Link className="text-primary hover:underline" to="/shortline/verify">明日验证</Link>
+      </nav>
       <HomeDashboard />
       <FinanceHomeAgent />
       <section id="home-features" className="mt-5" aria-labelledby="feature-heading">

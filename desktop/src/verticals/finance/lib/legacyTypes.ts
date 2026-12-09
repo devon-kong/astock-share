@@ -187,6 +187,7 @@ export interface DailyReviewLegacyResponse {
     next_date: string | null;
   };
   kpi: {
+    flow_note?: string | null;
     turnover: number | null;
     turnover_chg: number | null;
     turnover_chg_pct: number | null;
@@ -383,6 +384,7 @@ export interface IndustryDrilldown {
 }
 
 export interface MoneyFlowResponse {
+  latest_detail_date?: string | null;
   latest_flow_date: string | null;
   meta: LegacyMeta;
   market: MarketFilter;

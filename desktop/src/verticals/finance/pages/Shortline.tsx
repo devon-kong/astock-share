@@ -20,11 +20,11 @@ import type { EmotionResult } from "@/shortline/types";
 type Tab = "today" | "review" | "weekreview" | "weekly" | "history" | "verify" | "samples" | "structure";
 const TABS: PageTab<Tab>[] = [
   { key: "today", label: "今日情绪", icon: Flame },
+  { key: "weekly", label: "近 5 天", icon: CalendarRange },
+  { key: "verify", label: "明日验证", icon: ClipboardCheck },
   { key: "review", label: "AI 复盘", icon: Sparkles },
   { key: "weekreview", label: "AI 周报", icon: NotebookPen },
-  { key: "weekly", label: "近 5 天", icon: CalendarRange },
   { key: "history", label: "情绪历史", icon: History },
-  { key: "verify", label: "明日验证", icon: ClipboardCheck },
   { key: "samples", label: "涨停样本", icon: Sigma },
   { key: "structure", label: "结构变化", icon: Shuffle },
 ];

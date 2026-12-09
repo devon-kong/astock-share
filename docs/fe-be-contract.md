@@ -442,6 +442,7 @@ export interface IndustryDrilldown {
 }
 
 export interface MoneyFlowResponse {
+  latest_detail_date?: string | null; // 截至所选日的完整明细归档日
   latest_flow_date: string | null; // 当前市场口径下，截至所选交易日最近一次有四档大单净额的日期
   meta: LegacyMeta;
   market: MarketFilter;
@@ -609,3 +610,5 @@ export interface AgentSnapshotResponse {
   };
 }
 ```
+
+当行业归档缺少前序数据时，收盘同步可分别补存交易所指数风格、沪深个股涨跌分布和新浪市场分档汇总。补充表按日期和指标类型读取，仅在对应原归档缺失时使用。新浪报价与行情收盘价的差异随资金读数展示。

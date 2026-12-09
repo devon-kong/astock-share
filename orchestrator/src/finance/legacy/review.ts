@@ -1,6 +1,6 @@
 import path from "node:path";
 import { LegacyData, change, dayParam, diff, div, mean, num, obj, pct, pitRows, readJson, sum, text, validDay } from "./db.ts";
-import { INDEX, INDEX_CODES, LABEL, MARKETS, REVIEW_REP, SCOPE, connectData, fundamentals, key, largeNet, marketFlows, marketParam, marketScopes, returnPct, safeUrl, sqliteQuotes, totalNet } from "./market.ts";
+import { INDEX, INDEX_CODES, LABEL, MARKETS, REVIEW_REP, SCOPE, closeSupplements, connectData, fundamentals, key, largeNet, marketFlows, marketParam, marketScopes, returnPct, safeUrl, sqliteQuotes, totalNet } from "./market.ts";
 import { calendarPreview } from "./calendar.ts";
 import type { ServiceContext } from "../../service.ts";
 
@@ -12,7 +12,9 @@ async function structure(d: LegacyData, days: string[], at: number, signal?:Abor
   let raw: ReturnType<typeof obj> = {};
   if (day) try { raw=obj(readJson(path.join(d.paths.structure,`${day}.json`))); } catch { /* try PIT */ }
   const windows=obj(raw.windows);
-  const breadth=obj(obj(windows[day ?? ""]).breadth);
+  const archivedBreadth=obj(obj(windows[day ?? ""]).breadth);
+  const breadth = day && !(archivedBreadth.SSE && archivedBreadth.SZSE)
+    ? closeSupplements(d,day,day,"breadth")[0]?.payload ?? archivedBreadth : archivedBreadth;
   const sectors=new Map<string,Sector[]>();
   for (const date of dates) {
     const s=obj(windows[date]).sectors;
@@ -50,6 +52,10 @@ async function structure(d: LegacyData, days: string[], at: number, signal?:Abor
   }),note:breadth.SSE && breadth.SZSE ? "沪深可核验的个股涨跌统计，不含北交所。" : "所选日期缺少已核验的沪深个股涨跌分布。"};
   if (day && (!breadth.SSE || !breadth.SZSE)) d.gap(stock_dist.note);
   let style=Array.isArray(raw.style) ? raw.style : [];
+  if (day && style.length < 4) {
+    const values = closeSupplements(d,day,day,"style")[0]?.payload.values;
+    if (Array.isArray(values) && values.length === 4 && values.every(v => num(v) !== null)) style = values;
+  }
   if (day && style.length < 4 && dates.length>=2) {
     const p=await Promise.all(["sh.000300","sh.000852"].map(code=>pitRows(d,"index",code,dates[0]!,day,signal)));
     style=p.flatMap(rows=>{
@@ -127,6 +133,8 @@ export async function dailyReview(ctx: ServiceContext,q: Record<string,string>,s
     const flow=marketFlows(d,to,to).get(key(to,SCOPE[market]));
     const large=largeNet(flow), total=totalNet(flow);
     if (day && turnover === null) d.gap("所选交易日缺少该口径的完整成交额");
+    const flow_note = flow?.supplemental ? `新浪逐股日表与分档买卖明细核对，${flow.traded_count} 只有成交。其中 ${flow.price_differences} 只新浪报价与行情收盘价不同，资金按新浪口径统计。` : null;
+    if (flow_note) d.gap(flow_note);
     if (day && !flow) d.gap("所选交易日没有对应的资金流归档");
     const indices=INDEX_CODES.filter(code=>!("live" in INDEX[code])).map(code=>{
       const quotes=sqliteQuotes(d,code,from,to), row=quotes.find(r=>r.date===day);
@@ -146,7 +154,7 @@ export async function dailyReview(ctx: ServiceContext,q: Record<string,string>,s
     const stat=stock_dist.rows.find(r=>r.scope===(market === "ALL" ? "HS_ALL" : market));
     const rows=day ? connectData(d,day,day)(day) : [];
     const events=eventsFor(d,day,market === "ALL" ? "SSE" : market);
-    return {meta:d.meta(requested,day,days),market,calendar_nav:nav,kpi:{turnover,turnover_chg:diff(turnover,previous),turnover_chg_pct:change(turnover,previous),turnover_ma20:ma,turnover_ma20_ratio:div(turnover,ma),
+    return {meta:d.meta(requested,day,days),market,calendar_nav:nav,kpi:{flow_note,turnover,turnover_chg:diff(turnover,previous),turnover_chg_pct:change(turnover,previous),turnover_ma20:ma,turnover_ma20_ratio:div(turnover,ma),
       total_cap,float_cap,turnover_rate_pct:pct(turnover,float_cap),large_net:large,large_net_ratio_pct:pct(large,turnover),total_net:total,total_net_ratio_pct:pct(total,turnover),
       median_pct:stat?.median_pct ?? null,above3_pct:stat?.above3_pct ?? null,below3_pct:stat?.below3_pct ?? null,style_spread_1d_pp:spread1,style_spread_5d_pp:spread5},indices,market_compare,stock_dist,style_compare,industry_perf,
       connect:{rows,note:day && day>="2024-08-19" ? "北向买卖额与净额按新规不披露；南向金额为港元。" : null},events};

@@ -14,7 +14,7 @@ const CALIBER =
   "板数 = 东财涨停池的连板数;断板后又涨停(反包)从 1 重新数,名字旁标「N天M板」。\n" +
   "「4进5 1/3」= 昨天 4 板的 3 只里,今天还在涨停池的有 1 只;和晋级率卡片是同一个算法。\n" +
   "没接上的按今天的去向写:跌停 / 炸板(盘中封过又打开)/ 没涨停;涨跌幅优先用收盘后东财「昨日涨停池」里的当日表现。\n" +
-  "同一层按首次封板时间从早到晚排;「炸N」= 当天开板 N 次。首板太多,名单见下方「首板名单」。\n" +
+  "同一层按首次封板时间从早到晚排;「炸N」= 当天开板 N 次。首板和连板按当日连板数分层。\n" +
   "题材标签来自同花顺涨停揭秘的涨停原因,是源站编辑归因,不是公司确认;北交所的涨停股同花顺不收录,没有原因和标签。";
 
 /** 没接上的先列几只,多了折起来(1进2 常有二三十只) */
@@ -75,7 +75,7 @@ function fellSummary(fell: LadderFell[]): string {
   return `没接上 ${fell.length} 只(${parts.join(" · ")})`;
 }
 
-function LevelRow({ lv, prevAvailable }: { lv: LadderLevel; prevAvailable: boolean }) {
+function LevelRow({ lv, prevAvailable, showFirstBoards }: { lv: LadderLevel; prevAvailable: boolean; showFirstBoards: boolean }) {
   const [open, setOpen] = useState(false);
   const stocks = safeArray<LadderStock>(lv.stocks);
   const fell = safeArray<LadderFell>(lv.fell);
@@ -89,7 +89,7 @@ function LevelRow({ lv, prevAvailable }: { lv: LadderLevel; prevAvailable: boole
         {promo && <p className="text-[11px] tabular-nums text-muted-foreground sm:mt-0.5">{promo}</p>}
       </div>
       <div className="min-w-0 space-y-1.5">
-        {lv.boards === 1 ? (
+        {lv.boards === 1 && !showFirstBoards ? (
           <p className="text-[12px] text-muted-foreground">首板 {stocks.length} 只,名单见下方「首板名单」。</p>
         ) : stocks.length === 0 ? (
           <p className="text-[12px] text-muted-foreground">这一层今天没有涨停的。</p>
@@ -113,7 +113,7 @@ function LevelRow({ lv, prevAvailable }: { lv: LadderLevel; prevAvailable: boole
   );
 }
 
-export function BoardLadderPanel({ r, title = "连板天梯" }: { r: BoardLadderResult; title?: string }) {
+export function BoardLadderPanel({ r, title = "连板天梯", showFirstBoards = false }: { r: BoardLadderResult; title?: string; showFirstBoards?: boolean }) {
   const lad = r.ladder ?? { available: false };
   const levels = safeArray<LadderLevel>(lad.levels);
   const prevOk = lad.prev_available !== false;
@@ -147,7 +147,7 @@ export function BoardLadderPanel({ r, title = "连板天梯" }: { r: BoardLadder
           {levels.length === 0 ? (
             <p className="py-4 text-center text-sm text-muted-foreground">这一天没有涨停股</p>
           ) : (
-            <div>{levels.map((lv) => <LevelRow key={lv.boards} lv={lv} prevAvailable={prevOk} />)}</div>
+            <div>{levels.map((lv) => <LevelRow key={lv.boards} lv={lv} prevAvailable={prevOk} showFirstBoards={showFirstBoards} />)}</div>
           )}
         </>
       )}

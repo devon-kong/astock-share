@@ -35,7 +35,7 @@ export function CloseLadder({ day, panel }: { day: string; panel: Panel<BoardLad
   const title = `收盘梯队 · ${day}`;
   if (panel.state === "loading") return <p role="status" className="glass p-4 text-sm">{title} · 加载中…</p>;
   if (!panel.result || panel.result.date !== day) return <p role="status" className="glass p-4 text-sm">{title} · {panel.why || "缺少该交易日的梯队记录"}</p>;
-  return <BoardLadderPanel r={panel.result} title={title + (panel.settled === false ? " · 待定稿" : "")} />;
+  return <BoardLadderPanel showFirstBoards r={panel.result} title={title + (panel.settled === false ? " · 待定稿" : "")} />;
 }
 
 export function WatchArchive({ day, refreshNonce }: { day: string; refreshNonce: number }) {

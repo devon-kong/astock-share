@@ -48,6 +48,11 @@ export const NAV_SECTIONS: NavSection[] = [
     { to: "/money-flow", label: "资金流向", icon: "Coins" },
   ] },
   { label: "交易日志", icon: "BookOpenCheck", pages: [{ to: "/journal", label: "交易日志", icon: "BookOpenCheck" }] },
+  { label: "我的股票", icon: "Star", pages: [
+    { to: "/my-stocks", label: "自选与持仓", icon: "Wallet" },
+    { to: "/calendar", label: "事件日历", icon: "CalendarDays" },
+    { to: "/inbox", label: "提醒", icon: "Bell" },
+  ] },
   { label: "产业资讯", icon: "Radar", pages: [
     { to: "/intel", label: "资讯雷达", icon: "Radar" },
     { to: "/signals", label: "产业信号", icon: "Thermometer" },
@@ -58,11 +63,6 @@ export const NAV_SECTIONS: NavSection[] = [
     { to: "/debate", label: "多空辩论", icon: "Swords" },
     { to: "/backtest", label: "回测", icon: "FlaskConical" },
     { to: "/candidates", label: "候选池", icon: "ListFilter" },
-  ] },
-  { label: "我的股票", icon: "Star", pages: [
-    { to: "/my-stocks", label: "自选与持仓", icon: "Wallet" },
-    { to: "/calendar", label: "事件日历", icon: "CalendarDays" },
-    { to: "/inbox", label: "提醒", icon: "Bell" },
   ] },
   { label: "资料库", icon: "Library", pages: [
     { to: "/my-reports", label: "我的研报", icon: "FileText" },

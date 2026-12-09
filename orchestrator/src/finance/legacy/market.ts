@@ -91,8 +91,30 @@ export const FLOW_TIERS = ["super","large","small","retail"] as const;
 export const largeNet = (r?: Row) => sum([yuan(r?.super_net_minor),yuan(r?.large_net_minor)]);
 export const totalNet = (r?: Row) => yuan(r?.net_minor);
 export const amount = (r?: Row) => sum(FLOW_TIERS.map(t=>yuan(r?.[`${t}_amount_minor`])));
+export function closeSupplements(d: LegacyData, from: string, to: string, kind: string) {
+  const exists = d.all("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vra_review_close'", [], "收盘补充归档");
+  if (!exists.length) return [];
+  return d.all("SELECT trade_date,payload FROM vra_review_close WHERE kind=? AND trade_date BETWEEN ? AND ?",
+    [kind,from,to], "收盘补充归档").flatMap(row => {
+    try { return [{ date: String(row.trade_date), payload: obj(JSON.parse(String(row.payload))) }]; }
+    catch { d.gap("收盘补充归档格式异常"); return []; }
+  });
+}
+
 export function marketFlows(d: LegacyData,from: string,to: string) {
-  return new Map(d.all(`SELECT * FROM market_money_flow_daily WHERE trade_date BETWEEN ? AND ? AND dimension IN ('national','market')`,[from,to],"市场四档资金").map(r=>[key(r.trade_date,r.scope_id),r]));
+  const funds = new Map(d.all(`SELECT * FROM market_money_flow_daily WHERE trade_date BETWEEN ? AND ? AND dimension IN ('national','market')`,[from,to],"市场四档资金").map(r=>[key(r.trade_date,r.scope_id),r]));
+  for (const {date,payload} of closeSupplements(d,from,to,"funds")) {
+    for (const scope of Object.values(SCOPE)) {
+      const id = key(date,scope);
+      if (funds.has(id)) continue;
+      const totals = obj(payload[scope]);
+      if (!Number.isSafeInteger(totals.net_minor)) continue;
+      const row: Row = { trade_date:date, scope_id:scope, supplemental:1 };
+      for (const [field,value] of Object.entries(totals)) if (typeof value === "number" && Number.isSafeInteger(value)) row[field] = value;
+      funds.set(id,row);
+    }
+  }
+  return funds;
 }
 
 export const CHANNELS = [["SH_NORTH","沪股通","CNY"],["SZ_NORTH","深股通","CNY"],["SH_SOUTH","港股通（沪）","HKD"],["SZ_SOUTH","港股通（深）","HKD"]] as const;

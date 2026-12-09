@@ -130,8 +130,11 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
     const money=(v:number)=>`${(Math.abs(v)/1e8).toFixed(2)} 亿元`;
     const headline=large===null ? `${LABEL[market]}没有可核验的大单净额` : `${date} ${LABEL[market]}大单${large<0?"净流出":large>0?"净流入":"净额"} ${money(large)}`;
     const bullets=[total===null ? "全单净额缺少记录。" : `全单净额 ${total<0?"−":""}${money(total)}。`,chosen.margin_date && chosen.margin_net!==null ? `${chosen.margin_date} 融资净额 ${chosen.margin_net<0?"−":""}${money(chosen.margin_net)}。` : "没有可核验的融资披露。"];
-    const latest_flow_date=text(d.all("SELECT max(trade_date) AS day FROM market_money_flow_daily WHERE scope_id=? AND trade_date<=? AND super_net_minor IS NOT NULL AND large_net_minor IS NOT NULL",[SCOPE[market],date],"资金归档日")[0]?.day);
-    return {meta:d.meta(requested,day,days),market,latest_flow_date,calendar_nav:nav,plain_summary:{headline,bullets,caliber_note:"大单为新浪超大单与大单之和；相关系数为历史配对统计，不代表因果或投资建议。"},
+    const latest_detail_date=text(d.all("SELECT max(trade_date) AS day FROM market_money_flow_daily WHERE scope_id=? AND trade_date<=? AND super_net_minor IS NOT NULL AND large_net_minor IS NOT NULL",[SCOPE[market],date],"资金归档日")[0]?.day);
+    const lastNet = [...funds.values()].filter(row => row.scope_id === SCOPE[market] && largeNet(row)!==null).map(row => String(row.trade_date)).sort().at(-1);
+    const latest_flow_date = [latest_detail_date,lastNet].filter((dt): dt is string => !!dt).sort().at(-1) ?? null;
+    if (current?.supplemental) d.gap(`当日市场四档取自新浪逐股日表与买卖明细，${current.price_differences} 只新浪报价与行情收盘价不同。行业明细单独归档。`);
+    return {meta:d.meta(requested,day,days),market,latest_flow_date,latest_detail_date,calendar_nav:nav,plain_summary:{headline,bullets,caliber_note:"大单为新浪超大单与大单之和；相关系数为历史配对统计，不代表因果或投资建议。"},
       kpis:{large_net:large,total_net:total,margin_net:chosen.margin_net,margin_date:chosen.margin_date,index_name:INDEX[FLOW_REP[market]].name,index_pct:ret(date,market),streak_days,large_ratio_pct:pct(large,turnover)},
       trend_20d,tiers:{rows:tiersRows,gross_coverage_note},markets:mkt,connect_trend:{dates,north_turnover:connect.map(r=>r.north_turnover),north_net:connect.map(r=>r.north_net),south_turnover:connect.map(r=>r.south_turnover),south_net:connect.map(r=>r.south_net),latest_rows,live_supplement_note},...details,
       correlation:{signal,horizon,benchmarks,scatter_benchmark,points:observations(scatter_benchmark.code)}};

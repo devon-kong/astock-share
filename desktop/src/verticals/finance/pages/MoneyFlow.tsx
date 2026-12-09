@@ -439,10 +439,10 @@ export function MoneyFlow() {
       {sync.info && <p role="status" className="text-xs text-muted-foreground">{sync.info}</p>}
       {data?.meta.resolved_date && <p className="text-xs text-muted-foreground">
         收盘交易日 {data.meta.resolved_date} · 四档资金最近归档 {data.latest_flow_date ?? "尚无记录"} · 融资最近披露 {data.kpis.margin_date ?? "尚无记录"}
-        {data.latest_flow_date && data.latest_flow_date < data.meta.resolved_date &&
-          <button type="button" className="ml-2 text-primary underline" onClick={() => handleSelectDate(data.latest_flow_date!)}>查看最近资金归档</button>}
+        {data.latest_detail_date && data.latest_detail_date < data.meta.resolved_date &&
+          <button type="button" className="ml-2 text-primary underline" onClick={() => handleSelectDate(data.latest_detail_date!)}>查看 {data.latest_detail_date} 行业明细</button>}
       </p>}
-      {market === "ALL" && data?.meta.resolved_date === shanghaiDay() && data.kpis.large_net == null &&
+      {market === "ALL" && data?.meta.resolved_date === shanghaiDay() && !data.industries.length &&
         <CloseIndustryFlow key={data.meta.resolved_date} day={data.meta.resolved_date} />}
 
       {error && (
@@ -669,6 +669,17 @@ export function MoneyFlow() {
             </div>
           </GlassCard>
 
+          {/* 卡片 3：上市板块 (5) / 证监会行业 (86) + 5日下钻 */}
+          <MoneyFlowSectorCard
+            boards={data.boards}
+            industries={data.industries}
+            selectedIndustry={selectedIndustry}
+            drilldown={data.drilldown}
+            drillLoading={loading && selectedIndustry !== null}
+            showTips={showTips}
+            onSelectIndustry={setSelectedIndustry}
+          />
+
           {/* 卡片 2：北向 & 南向互联互通趋势 */}
           <GlassCard className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -735,17 +746,6 @@ export function MoneyFlow() {
               <p className="text-[11px] text-muted-foreground">{data.connect_trend.live_supplement_note}</p>
             )}
           </GlassCard>
-
-          {/* 卡片 3：上市板块 (5) / 证监会行业 (86) + 5日下钻 */}
-          <MoneyFlowSectorCard
-            boards={data.boards}
-            industries={data.industries}
-            selectedIndustry={selectedIndustry}
-            drilldown={data.drilldown}
-            drillLoading={loading && selectedIndustry !== null}
-            showTips={showTips}
-            onSelectIndustry={setSelectedIndustry}
-          />
 
           {/* 卡片 4：资金与指数涨跌相关性验证 */}
           <GlassCard className="space-y-3">

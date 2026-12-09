@@ -18,6 +18,7 @@ import { assistantTools, ledgerInsertMany, repoRootFromHere, type ServiceContext
 import { LegacyData, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
 import { marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
 import { dailyReview } from "../src/finance/legacy/review.ts";
+import { marketFlows, largeNet, key } from "../src/finance/legacy/market.ts";
 import { marketTrends } from "../src/finance/legacy/trends.ts";
 import { moneyFlow } from "../src/finance/legacy/money_flow.ts";
 import { macroCalendar } from "../src/finance/legacy/calendar.ts";
@@ -180,6 +181,24 @@ printf '%s' '[["2026-12-04",100,105,99,104]]'
   const trend=await marketTrends({...ctx,python:path.join(root,".venv/bin/python")},{index:"000905",from:"2026-12-04",to:"2026-12-04"});
   assert.deepEqual(trend.index,{code:"000905",name:"中证500",source:"live_endpoint"});
   assert.equal(trend.bars.at(-1)?.close,104);
+});
+
+test("分档补充记录限定交易日，原归档优先，不把行业汇总写进逐股表", t => {
+  const { ctx, sqlite } = fixture(t, "unused");
+  const db = new DatabaseSync(sqlite);
+  db.exec("CREATE TABLE market_money_flow_daily(trade_date,dimension,scope_id,super_net_minor,large_net_minor); CREATE TABLE vra_review_close(trade_date,kind,payload)");
+  db.prepare("INSERT INTO market_money_flow_daily VALUES (?,?,?,?,?)").run("2026-12-07","national","ALL_A",100,200);
+  for (const day of ["2026-12-07","2026-12-08","2026-12-09"]) {
+    db.prepare("INSERT INTO vra_review_close VALUES (?,?,?)").run(day,"funds",JSON.stringify({ALL_A:{net_minor:700,super_net_minor:200,large_net_minor:300}}));
+  }
+  db.close();
+  const reader = new LegacyData(ctx);
+  try {
+    const rows = marketFlows(reader,"2026-12-07","2026-12-08");
+    assert.equal(largeNet(rows.get(key("2026-12-07","ALL_A"))),3);
+    assert.equal(largeNet(rows.get(key("2026-12-08","ALL_A"))),5);
+    assert.equal(rows.has(key("2026-12-09","ALL_A")),false);
+  } finally { reader.close(); }
 });
 
 test("absent archive returns explicit missing-data gaps and creates nothing",async t=>{

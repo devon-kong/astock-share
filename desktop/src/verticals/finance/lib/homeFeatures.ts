@@ -15,6 +15,11 @@ export const HOME_FEATURE_GROUPS = [
   { title: "交易日志", detail: "自己的单子对上当时的情绪", features: [
     { to: "/journal", title: "交易日志", detail: "按情绪环境、板位、打法分组看自己的胜率，在险资金、纪律与模式卡" },
   ] },
+  { title: "我的股票", detail: "自选、持仓和它们的事件", features: [
+    { to: "/my-stocks", title: "自选与持仓", detail: "自选总览、持仓台账与收益" },
+    { to: "/calendar", title: "事件日历", detail: "自选和持仓未来 30 天的事件" },
+    { to: "/inbox", title: "提醒", detail: "盘前提醒、收盘摘要、自选变化与推送" },
+  ] },
   { title: "产业资讯", detail: "产业正在发生什么", features: [
     { to: "/intel", title: "资讯雷达", detail: "聚合新闻、公告与事件线索" },
     { to: "/signals", title: "产业信号", detail: "跟踪上下游的变化线索" },
@@ -27,11 +32,6 @@ export const HOME_FEATURE_GROUPS = [
     { to: "/debate", title: "多空辩论", detail: "同一份数据正反立论，寻找盲点（A 股）" },
     { to: "/backtest", title: "回测", detail: "验证历史表现与策略假设" },
     { to: "/candidates", title: "候选池", detail: "按你设的条件逐只核对，不排名" },
-  ] },
-  { title: "我的股票", detail: "自选、持仓和它们的事件", features: [
-    { to: "/my-stocks", title: "自选与持仓", detail: "自选总览、持仓台账与收益" },
-    { to: "/calendar", title: "事件日历", detail: "自选和持仓未来 30 天的事件" },
-    { to: "/inbox", title: "提醒", detail: "盘前提醒、收盘摘要、自选变化与推送" },
   ] },
   { title: "资料库", detail: "把研究积累留在自己手里", features: [
     { to: "/my-reports", title: "我的研报", detail: "导入、查阅和分析研究资料" },

@@ -17,6 +17,11 @@ test("日期控件显示完整日期，收盘梯队拒绝显示其他交易日�
     assert.match(text, /收盘梯队 · 2026-12-09/);
     assert.match(text, /缺少该交易日/);
     assert.doesNotMatch(text, /2026-12-08/);
+    const names = textOf(r.html(CloseLadder, { day: "2026-12-09", panel: { state: "done", settled: true,
+      result: { date: "2026-12-09", ladder: { available: true, levels: [{ boards: 1,
+        stocks: [{ code: "600001", name: "首板样本", tags: [] }], fell: [] }] } } } }));
+    assert.match(names, /首板样本/);
+    assert.doesNotMatch(names, /名单见下方/);
   });
 });
 
