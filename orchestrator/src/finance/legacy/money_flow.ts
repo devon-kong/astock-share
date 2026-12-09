@@ -9,15 +9,25 @@ const boardLabels:Record<string,string>={BSE_TOTAL:"北交所",SSE_MAIN_A:"沪�
 const stockMeasure=FLOW_TIERS.map(t=>`${t}_amount_minor`).join("+");
 const S_BIG="super_net_minor+large_net_minor";
 const venue=(market:Market)=>market === "ALL" ? null : SCOPE[market];
+// Published close supplements use exactly the same grouping fields as the original archive.
+const stockFields = "trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct";
+function stockPeriod(d:LegacyData, from:string, to:string) {
+  const exists=d.all("SELECT 1 FROM sqlite_schema WHERE name='vra_stock_flow' AND type='table'",[],"逐股补充归档").length>0;
+  const sql=`SELECT ${stockFields} FROM stock_money_flow_daily WHERE trade_date BETWEEN ? AND ?`;
+  if (!exists) return {sql,args:[from,to]};
+  return {sql:sql+` UNION ALL SELECT ${stockFields} FROM vra_stock_flow s WHERE trade_date BETWEEN ? AND ?
+    AND NOT EXISTS (SELECT 1 FROM stock_money_flow_daily a WHERE a.trade_date=s.trade_date)`,args:[from,to,from,to]};
+}
 function sectors(d:LegacyData,dates:string[],market:Market,industry:string|undefined,base:number|null) {
   const date=dates.at(-1);
   if (!date) return {boards:[],industries:[],drilldown:null};
   const stockFilter=venue(market) ? " AND scope_id=?" : "";
-  const args=[dates[0]!,date,...(venue(market) ? [SCOPE[market]] : [])];
+  const period=stockPeriod(d,dates[0]!,date);
+  const args=[...period.args,...(venue(market) ? [SCOPE[market]] : [])];
   const common=`sum(net_minor) net_minor, sum(super_net_minor) super_net_minor,sum(large_net_minor) large_net_minor,
     sum(super_amount_minor) super_amount_minor,sum(large_amount_minor) large_amount_minor,sum(small_amount_minor) small_amount_minor,sum(retail_amount_minor) retail_amount_minor,
     count(*) stock_count,count(*) FILTER(WHERE (${stockMeasure})>0) traded_count`;
-  const rows=d.all(`WITH stock AS (SELECT * FROM stock_money_flow_daily WHERE trade_date BETWEEN ? AND ?${stockFilter}), grouped AS (
+  const rows=d.all(`WITH archive AS (${period.sql}), stock AS (SELECT * FROM archive WHERE 1=1${stockFilter}), grouped AS (
       SELECT trade_date,'industry' dimension,industry scope_id,${common} FROM stock WHERE nullif(industry,'') IS NOT NULL GROUP BY 1,3
       UNION ALL SELECT trade_date,'board',board,${common} FROM stock GROUP BY 1,3
     ), active AS (SELECT * FROM stock WHERE (${stockMeasure})>0), typed AS (
@@ -47,8 +57,9 @@ function sectors(d:LegacyData,dates:string[],market:Market,industry:string|undef
   const it=industry ? industries.find(r=>r.name===industry) : null;
   let drilldown=null;
   if(it && industry) {
-    const list=d.all(`SELECT symbol,${S_BIG} big,return_pct,(${stockMeasure}) amount FROM stock_money_flow_daily
-      WHERE trade_date=? AND industry=? AND (${stockMeasure})>0${stockFilter} ORDER BY big DESC,symbol`,[date,industry,...(venue(market)?[SCOPE[market]]:[])],"行业个股明细");
+    const daily=stockPeriod(d,date,date);
+    const list=d.all(`WITH archive AS (${daily.sql}) SELECT symbol,${S_BIG} big,return_pct,(${stockMeasure}) amount FROM archive
+      WHERE trade_date=? AND industry=? AND (${stockMeasure})>0${stockFilter} ORDER BY big DESC,symbol`,[...daily.args,date,industry,...(venue(market)?[SCOPE[market]]:[])],"行业个股明细");
     const series_5d=dates.map(dt=>{const r=by.get(`industry/${key(dt,industry)}`); return {date:dt,large_net:largeNet(r),buy_coverage_pct:coverage(r),up_ratio_pct:up(r)};});
     const names=stockNames(d.paths.root,date);
     const stock=(r:Row)=>({symbol:String(r.symbol),name:names.get(String(r.symbol)) ?? null,large_net:yuan(r.big),return_pct:num(r.return_pct),amount:yuan(r.amount)});
@@ -130,10 +141,16 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
     const money=(v:number)=>`${(Math.abs(v)/1e8).toFixed(2)} 亿元`;
     const headline=large===null ? `${LABEL[market]}没有可核验的大单净额` : `${date} ${LABEL[market]}大单${large<0?"净流出":large>0?"净流入":"净额"} ${money(large)}`;
     const bullets=[total===null ? "全单净额缺少记录。" : `全单净额 ${total<0?"−":""}${money(total)}。`,chosen.margin_date && chosen.margin_net!==null ? `${chosen.margin_date} 融资净额 ${chosen.margin_net<0?"−":""}${money(chosen.margin_net)}。` : "没有可核验的融资披露。"];
-    const latest_detail_date=text(d.all("SELECT max(trade_date) AS day FROM market_money_flow_daily WHERE scope_id=? AND trade_date<=? AND super_net_minor IS NOT NULL AND large_net_minor IS NOT NULL",[SCOPE[market],date],"资金归档日")[0]?.day);
+    const detailSources=["SELECT max(trade_date) AS day FROM stock_money_flow_daily WHERE trade_date<=?"+(venue(market) ? " AND scope_id=?" : "")];
+    const dateArgs=venue(market) ? [date,SCOPE[market]] : [date];
+    if (d.all("SELECT 1 FROM sqlite_schema WHERE name='vra_stock_flow' AND type='table'",[],"逐股补充归档").length) {
+      detailSources.push(detailSources[0]!.replace("stock_money_flow_daily","vra_stock_flow"));
+    }
+    const latest_detail_date=text(d.all(`SELECT max(day) day FROM (${detailSources.join(" UNION ALL ")})`,
+      detailSources.flatMap(()=>dateArgs),"逐股明细归档日")[0]?.day);
     const lastNet = [...funds.values()].filter(row => row.scope_id === SCOPE[market] && largeNet(row)!==null).map(row => String(row.trade_date)).sort().at(-1);
     const latest_flow_date = [latest_detail_date,lastNet].filter((dt): dt is string => !!dt).sort().at(-1) ?? null;
-    if (current?.supplemental) d.gap(`当日市场四档取自新浪逐股日表与买卖明细，${current.price_differences} 只新浪报价与行情收盘价不同。行业明细单独归档。`);
+    if (current?.supplemental) d.gap(`当日净额取自新浪逐股日表，${current.price_differences} 只新浪报价与行情收盘价不同。`);
     return {meta:d.meta(requested,day,days),market,latest_flow_date,latest_detail_date,calendar_nav:nav,plain_summary:{headline,bullets,caliber_note:"大单为新浪超大单与大单之和；相关系数为历史配对统计，不代表因果或投资建议。"},
       kpis:{large_net:large,total_net:total,margin_net:chosen.margin_net,margin_date:chosen.margin_date,index_name:INDEX[FLOW_REP[market]].name,index_pct:ret(date,market),streak_days,large_ratio_pct:pct(large,turnover)},
       trend_20d,tiers:{rows:tiersRows,gross_coverage_note},markets:mkt,connect_trend:{dates,north_turnover:connect.map(r=>r.north_turnover),north_net:connect.map(r=>r.north_net),south_turnover:connect.map(r=>r.south_turnover),south_net:connect.map(r=>r.south_net),latest_rows,live_supplement_note},...details,

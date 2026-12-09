@@ -133,7 +133,7 @@ export async function dailyReview(ctx: ServiceContext,q: Record<string,string>,s
     const flow=marketFlows(d,to,to).get(key(to,SCOPE[market]));
     const large=largeNet(flow), total=totalNet(flow);
     if (day && turnover === null) d.gap("所选交易日缺少该口径的完整成交额");
-    const flow_note = flow?.supplemental ? `新浪逐股日表与分档买卖明细核对，${flow.traded_count} 只有成交。其中 ${flow.price_differences} 只新浪报价与行情收盘价不同，资金按新浪口径统计。` : null;
+    const flow_note = flow?.supplemental ? `新浪逐股日表，${flow.traded_count} 只有成交。其中 ${flow.price_differences} 只新浪报价与行情收盘价不同，资金按新浪口径统计。` : null;
     if (flow_note) d.gap(flow_note);
     if (day && !flow) d.gap("所选交易日没有对应的资金流归档");
     const indices=INDEX_CODES.filter(code=>!("live" in INDEX[code])).map(code=>{

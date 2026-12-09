@@ -317,7 +317,7 @@ export function MoneyFlowSectorCard({
           />
         </div>
       ) : (
-        <p className="py-4 text-center text-xs text-muted-foreground">当前口径暂无板块/行业资金数据。</p>
+        <p className="py-4 text-center text-xs text-muted-foreground">{rawRows.length ? "该指标没有可绘制的净流入或净流出。" : "所选日期和市场尚无逐股资金明细，可点页面顶部的刷新补取。"}</p>
       )}
 
       {/* 行业 5 日下钻面板 */}
@@ -425,7 +425,7 @@ export function MoneyFlowSectorCard({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={dimension === "industry" ? "搜索 86 个证监会行业…" : "搜索上市板块…"}
+              placeholder={dimension === "industry" ? `搜索证监会行业（${industries.length}）…` : "搜索上市板块…"}
               className="w-full rounded-md border border-border/70 bg-background py-1 pl-7 pr-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
             />
           </div>

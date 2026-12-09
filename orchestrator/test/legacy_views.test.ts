@@ -201,6 +201,30 @@ test("分档补充记录限定交易日，原归档优先，不把行业汇总�
   } finally { reader.close(); }
 });
 
+test("行业补充明细供板块、行业和个股下钻复用，完整原档优先", async t => {
+  const {ctx,sqlite}=fixture(t,"unused");
+  const db=new DatabaseSync(sqlite);
+  db.exec(`INSERT INTO index_daily VALUES ('000001.SH','2026-12-07');
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+      super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+    CREATE TABLE vra_stock_flow AS SELECT * FROM stock_money_flow_daily WHERE 0;
+    INSERT INTO stock_money_flow_daily VALUES ('2026-12-04','sh600001','SSE_A','SSE_MAIN_A','旧原档',300,100,200,500,500,0,0,1);
+    INSERT INTO vra_stock_flow VALUES ('2026-12-04','sh600001','SSE_A','SSE_MAIN_A','旧补充',900,400,500,900,900,0,0,2),
+      ('2026-12-07','sh600001','SSE_A','SSE_MAIN_A','新行业',800,300,500,900,900,0,0,2)`);
+  db.close();
+  const past=await moneyFlow(ctx,{date:"2026-12-04"});
+  assert.deepEqual(past.industries.map(r=>r.name),["旧原档"]);
+  assert.equal(past.latest_detail_date,"2026-12-04");
+  const next=await moneyFlow(ctx,{date:"2026-12-07",market:"SSE",industry:"新行业"});
+  assert.equal(next.latest_detail_date,"2026-12-07");
+  assert.equal(next.industries[0]?.large_net,8);
+  assert.equal(next.boards[0]?.large_net,8);
+  assert.equal(next.drilldown?.top_buy[0]?.symbol,"sh600001");
+  const other=await moneyFlow(ctx,{date:"2026-12-07",market:"SZSE"});
+  assert.equal(other.industries.length,0);
+  assert.equal(other.latest_detail_date,null);
+});
+
 test("absent archive returns explicit missing-data gaps and creates nothing",async t=>{
   const ctx=context(t);
   useRoot(t,path.join(ctx.dataRoot,"absent"));

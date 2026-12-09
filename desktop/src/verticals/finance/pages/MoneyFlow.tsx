@@ -427,7 +427,7 @@ export function MoneyFlow() {
           type="button"
           onClick={() => {
             void load();
-            if (!selectedDate || selectedDate === shanghaiDay()) void sync.start("market_close");
+            void sync.start("market_close", selectedDate && selectedDate !== shanghaiDay() ? selectedDate : undefined);
           }}
           disabled={loading || sync.busy}
           className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-border/60 px-2.5 py-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"

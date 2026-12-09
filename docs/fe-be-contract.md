@@ -40,7 +40,7 @@
 ### `GET /view/market_sync`
 返回历史库可用性、各表覆盖范围与增量同步任务状态。
 
-页面轮询使用 `?coverage=0`，此时 `coverage` 为空数组，可省去大表覆盖统计。省略参数时返回完整覆盖统计。最新视图的刷新通过 `POST /view/market_sync` 启动 `market_close`；选定历史日时仅重读该日。同步分项完成后，页面重读已发布的归档。
+页面轮询使用 `?coverage=0`，此时 `coverage` 为空数组，可省去大表覆盖统计。省略参数时返回完整覆盖统计。最新视图的刷新通过 `POST /view/market_sync` 启动 `market_close`；资金流向页选定历史日时，刷新会携带 `flow_date` 补取该日逐股资金；每日复盘的历史日刷新重读已归档数据。同步分项完成后，页面重读已发布的归档。
 
 ```ts
 export type SyncScope = "market_close" | "post_disclosure" | "all";
@@ -82,7 +82,7 @@ export interface MarketSyncStatus {
 ```
 
 ### `POST /view/market_sync`
-Request body: `{ scope?: "market_close" | "post_disclosure" | "all" }`（默认 `"all"`）。
+Request body: `{ scope?: "market_close" | "post_disclosure" | "all", flow_date?: string }`（默认 `"all"`）。
 Response:
 ```ts
 export interface MarketSyncTriggerResult {
@@ -611,4 +611,4 @@ export interface AgentSnapshotResponse {
 }
 ```
 
-当行业归档缺少前序数据时，收盘同步可分别补存交易所指数风格、沪深个股涨跌分布和新浪市场分档汇总。补充表按日期和指标类型读取，仅在对应原归档缺失时使用。新浪报价与行情收盘价的差异随资金读数展示。
+当行业归档缺少前序数据时，收盘同步可分别补存交易所指数风格、沪深个股涨跌分布和新浪市场分档汇总。补充表按日期和指标类型读取，仅在对应原归档缺失时使用。资金明细按当日挂牌名录、当时已公布的行业分类及有日期的新浪逐股记录归档。行业合计、上市板块和个股下钻使用同一份明细。历史日期缺少收盘留存的单边买卖额时保留空值。新浪报价与行情收盘价的差异随资金读数展示。

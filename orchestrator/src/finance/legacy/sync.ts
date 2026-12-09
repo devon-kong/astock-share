@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { JobDeferred, type JobContext, type JobResult } from "../../notify.ts";
 import { ServiceError, type ServiceContext } from "../../service.ts";
-import { LegacyData, accessible, chinaDay, choice, invalidateLegacyCache, num, obj, runProcess, shiftDay, text } from "./db.ts";
+import { LegacyData, accessible, chinaDay, choice, invalidateLegacyCache, num, obj, runProcess, shiftDay, text, validDay } from "./db.ts";
 import { claimSync, readSyncState } from "./sync_lock.ts";
 
 const SCOPES = ["market_close", "post_disclosure", "all"] as const;
@@ -58,8 +58,8 @@ try:
 except Exception as primary_error:
     helpers = {"__name__": "close_metrics"}
     exec(${JSON.stringify(closeMetrics)}, helpers)
-    helpers["collect"]("${kind}", sys.argv[-1])
-    raise RuntimeError("当日市场汇总已补齐，完整行业归档仍有缺口") from primary_error`;
+    ${kind === "funds" ? 'helpers["collect_fund_range"](*sys.argv[1:3])' : 'helpers["collect"]("structure", sys.argv[-1])'}
+    ${kind === "funds" ? 'print("新浪逐股、板块及行业资金已归档")' : 'raise RuntimeError("当日市场汇总已补齐，完整行业归档仍有缺口") from primary_error'}`;
 }
 const financeCode = `
 import sys
@@ -91,7 +91,7 @@ function taskPlan(scope: SyncScope, closeDay: string, latest: string | null, asO
   ];
   return scope === "market_close" ? close : scope === "post_disclosure" ? disclosure : [...close,...disclosure];
 }
-type Options = { runner?: typeof runProcess; now?: Date; scheduledDay?: string; signal?: AbortSignal };
+type Options = { runner?: typeof runProcess; now?: Date; scheduledDay?: string; flowDay?: string; signal?: AbortSignal };
 function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
   const old = marketSyncStatus(ctx);
   const response = (accepted: boolean,already_running: boolean,message: string,status = old, completion: Promise<string | null> | null = null) =>
@@ -115,7 +115,15 @@ function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
     const disclosureDay = scope === "all" || (afterClose && opts.scheduledDay) ? day : archived ?? day;
     if (!day) return response(false,false,"没有可同步的已收盘交易日");
     const flowLatest = old.coverage.find(table => table.table === "market_money_flow_daily")?.max_date ?? null;
-    const tasks = taskPlan(scope,day,old.db_latest_day,today,disclosureDay,flowLatest);
+    if (opts.flowDay) {
+      const session = p.all("SELECT session FROM calendar_day WHERE calendar_code='SSE' AND day=?",[opts.flowDay],"交易日历")[0]?.session;
+      if (opts.flowDay > day || (session !== "full" && session !== "half")) {
+        return response(false,false,"请选择已收盘的交易日补取资金");
+      }
+    }
+    const tasks = opts.flowDay
+      ? [cmd("stock_flow",`${opts.flowDay} 逐股与行业资金`,["-c",closeMetrics,"funds",opts.flowDay],9)]
+      : taskPlan(scope,day,old.db_latest_day,today,disclosureDay,flowLatest);
     const state: StatusFile = { current_scope:scope,last_run_at:now.toISOString(),last_ok_at:null,last_error:null,db_latest_day:old.db_latest_day,running:true,
       tasks:tasks.map(({id,label})=>({id,label,status:"skipped",started_at:null,finished_at:null,exit_code:null,summary:"等待运行"})) };
     const lease = claimSync(p.syncFile, previous => {
@@ -180,7 +188,9 @@ export async function marketSyncView(ctx: ServiceContext, q: Record<string,strin
 export function marketSyncAct(ctx: ServiceContext, body: unknown) {
   const v = obj(body).scope;
   if (v !== undefined && (typeof v !== "string" || !SCOPES.includes(v as SyncScope))) throw new ServiceError("bad_request","无效的同步范围");
-  return triggerMarketSync(ctx,choice(v as string | undefined,SCOPES,"all"));
+  const day = obj(body).flow_date;
+  if (day !== undefined && (v !== "market_close" || !validDay(day))) throw new ServiceError("bad_request","资金补取日期或范围无效");
+  return triggerMarketSync(ctx,choice(v as string | undefined,SCOPES,"all"),{flowDay:day as string | undefined});
 }
 export async function legacySyncJob(j: JobContext, scope: Exclude<SyncScope,"all">): Promise<JobResult> {
   const { result, completion } = startMarketSync(j.ctx,scope,{ now:j.now,scheduledDay:j.day,signal:j.signal });

@@ -6,7 +6,7 @@ import sys
 import threading
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal
 from statistics import median
@@ -14,7 +14,8 @@ from statistics import median
 import requests
 from stock_market.daily_breadth import API, SCOPE, official_anchors, prices, report_rows, tencent_quotes
 from stock_market.daily_structure import style_returns
-from stock_market.money_flow import BUCKETS, cents, close_amounts
+from stock_market.money_flow import BUCKETS, board_for, cents, close_amounts, industries
+from stock_market.national_breadth_source import full_day_suspensions
 from stock_market.sources import ROOT, atomic_bytes, get
 
 DIRECTORY = ROOT / 'data/raw/review-close'
@@ -33,13 +34,15 @@ def publish(db, day, kind, payload):
         db.execute('INSERT OR REPLACE INTO vra_review_close VALUES (?,?,?)', (day, kind, json.dumps(payload)))
 
 
+def report(name, params, provider):
+    return vars(get(provider, API, {'reportName': name, **params})[1])
+
+
 def sample(db, day):
     path = DIRECTORY / (day + '-roster.json.gz')
     if path.exists():
         return json.loads(gzip.decompress(path.read_bytes()))
     official = official_anchors(db, day)
-    def report(name, params, provider):
-        return vars(get(provider, API, {'reportName': name, **params})[1])
     val = report('RPT_VALUEANALYSIS_DET', dict(columns='ALL', filter=f"(TRADE_DATE='{day}')",
                  pageSize=6000, pageNumber=1, sortColumns='SECUCODE', sortTypes=1), 'national-breadth-valuations')
     ipo = report('RPTA_APP_IPOAPPLY', dict(columns='ALL', filter=f"(LISTING_DATE='{day}')", pageSize=500), 'national-breadth-ipo')
@@ -92,55 +95,94 @@ def style(db, day):
     publish(db, day, 'style', dict(values=values,sources=refs))
 
 
+def history_sample(db, day):
+    """Use the dated roster and full-day halt disclosures, never a live quote for a past day."""
+    official = official_anchors(db, day)
+    val = report('RPT_VALUEANALYSIS_DET', dict(columns='ALL', filter=f"(TRADE_DATE='{day}')",
+                 pageSize=6000, pageNumber=1, sortColumns='SECUCODE', sortTypes=1), 'national-breadth-valuations')
+    halt = report('RPT_CUSTOM_SUSPEND_DATA_INTERFACE', dict(columns='ALL', pageSize=100,
+                  filter=f"""(MARKET="全部")(DATETIME='{day}')"""), 'national-breadth-suspensions')
+    rows = prices(val, day)
+    suspended = full_day_suspensions(json.loads((ROOT/halt['path']).read_bytes()), day) if report_rows(halt, allow_empty=True) else set()
+    ipo = report('RPTA_APP_IPOAPPLY', dict(columns='ALL', filter=f"(LISTING_DATE='{day}')", pageSize=500), 'national-breadth-ipo')
+    new = {r['SECUCODE'] for r in report_rows(ipo, allow_empty=True)}
+    counts = Counter(SCOPE[code[-2:]] for code in rows)
+    if not (suspended | new) <= rows.keys() or any(counts[k] != v['listed_count']['value'] for k,v in official.items()):
+        raise ValueError(f'{day} 挂牌名录不完整')
+    excluded = suspended | new
+    return {code: [str(r['CLOSE_PRICE']), r['CHANGE_RATE'] if code not in excluded else None,
+                   code not in suspended] for code,r in rows.items()}
+
+
+def sina_request(url, params):
+    if not hasattr(CLIENT, 'session'):
+        CLIENT.session = requests.Session()
+        retry = requests.adapters.Retry(total=2, backoff_factor=.4, status_forcelist=[429, 502, 503, 504])
+        CLIENT.session.mount('https://', requests.adapters.HTTPAdapter(max_retries=retry))
+    response = CLIENT.session.get(url, params=params, timeout=(5,12))
+    response.raise_for_status()
+    return response.json()
+
+
+def dated_fund_row(symbol, day, size):
+    page, before = 1, None
+    while True:
+        rows = sina_request(FLOWS, dict(daima=symbol, num=size, page=page, sort='opendate', asc=0))
+        matches = [r for r in rows if r['opendate'] == day]
+        if len(matches) == 1:
+            return matches[0]
+        if matches or len(rows) < size or rows[-1]['opendate'] <= day or (before and rows[-1]['opendate'] >= before):
+            raise ValueError(f'{symbol} 缺少唯一的 {day} 新浪分档')
+        page, before = page+1, rows[-1]['opendate']
+
+
 def funds(db, day):
-    stocks = sample(db,day)['stocks']
+    now = datetime.now(ZoneInfo('Asia/Shanghai'))
+    today = now.date().isoformat()
+    if day > today or (day == today and now.hour < 15):
+        raise ValueError('资金明细尚未收盘')
+    roster_path = DIRECTORY / (day+'-roster.json.gz')
+    stocks = sample(db,day)['stocks'] if day == today or roster_path.exists() else history_sample(db,day)
     path = DIRECTORY / (day+'-sina.json.gz')
     records = json.loads(gzip.decompress(path.read_bytes())) if path.exists() else {}
     sides_path = DIRECTORY / (day+'-sina-sides.json.gz')
     sides = json.loads(gzip.decompress(sides_path.read_bytes())) if sides_path.exists() else {}
     active = {s for s,(_,_,traded) in stocks.items() if traded}
-    now = datetime.now(ZoneInfo('Asia/Shanghai'))
+    history_size = max(3, (now.date()-date.fromisoformat(day)).days+2)
     for dest, saved, current in [(path,records,False),(sides_path,sides,True)]:
         pending = sorted(active-saved.keys())
         if not pending:
             continue
         if current and (day!=now.date().isoformat() or now.hour<15):
-            raise ValueError('新浪买卖明细须在本交易日收盘后留存')
+            continue
         def fetch(code):
-            if not hasattr(CLIENT,'session'):
-                CLIENT.session = requests.Session()
-            params = dict(daima=code[-2:].lower()+code[:6])
-            url = FLOWS
-            if current:
-                url = FLOWS.rsplit('.',1)[0]+'.ssi_ssfx_flzjtj'
-            else:
-                params.update(num=3,page=1,sort='opendate',asc=0)
-            response = CLIENT.session.get(url, params=params, timeout=(5,12))
-            response.raise_for_status()
-            rows = response.json()
-            if current:
-                close_amounts(rows, records[code])
-                return code,rows
-            matches = [r for r in rows if r['opendate']==day]
-            if len(matches)!=1:
-                raise ValueError(f'{code} 缺少 {day} 的新浪分档')
-            return code,matches[0]
+            symbol = code[-2:].lower()+code[:6]
+            if not current:
+                return code, dated_fund_row(symbol, day, min(history_size,500))
+            rows = sina_request(FLOWS.rsplit('.',1)[0]+'.ssi_ssfx_flzjtj', {'daima':symbol})
+            close_amounts(rows, records[code])
+            return code,rows
         try:
             with ThreadPoolExecutor(6) as pool:
                 for i,(code,row) in enumerate(pool.map(fetch,pending),1):
                     saved[code]=row
                     if i%500==0:
                         pack(dest,saved)
+        except (requests.RequestException, ValueError, KeyError):
+            if not current:
+                raise
         finally:
             pack(dest,saved)
-    if records.keys()!=active or sides.keys()!=active:
+    if records.keys()!=active or not sides.keys() <= active:
         raise ValueError('逐股资金样本未齐')
+    labels = industries()
+    labels = labels[max(d for d in labels if d <= day)]
+    details = []
     result = defaultdict(Counter)
     for code,row in records.items():
         if row['opendate']!=day:
             raise ValueError(f'{code} 新浪日期或收盘价无法核对')
-        amounts_by_side = close_amounts(sides[code],row)
-        buys, sells = amounts_by_side[:4], amounts_by_side[4:]
+        amounts_by_side = close_amounts(sides[code],row) if code in sides else None
         net = cents(row['netamount'])
         nets = [cents(row[f'r{i}_net']) for i in range(4)]
         amounts = [cents(row[f'r{i}']) for i in range(4)]
@@ -148,18 +190,46 @@ def funds(db, day):
             raise ValueError(f'{code} 分档资金未闭合')
         metrics = dict(net_minor=net, **{k+'_net_minor':n for k,n in zip(BUCKETS,nets)},
                        **{k+'_amount_minor':a for k,a in zip(BUCKETS,amounts)})
-        for i,k in enumerate(BUCKETS):
-            metrics[k+'_in_minor'] = buys[i]
-            metrics[k+'_out_minor'] = sells[i]
+        if amounts_by_side:
+            for i,k in enumerate(BUCKETS):
+                metrics[k+'_in_minor'] = amounts_by_side[i]
+                metrics[k+'_out_minor'] = amounts_by_side[4+i]
+        symbol = code[-2:].lower()+code[:6]
+        rate = stocks[code][1]
+        details.append((day,symbol,SCOPE[code[-2:]],board_for(symbol),labels.get(symbol,'未分类'),
+                        net,*nets[:2],*amounts,float(rate) if rate is not None else None))
         metrics['price_differences'] = int(Decimal(row['trade'])!=Decimal(stocks[code][0]))
         metrics['traded_count'] = 1
         for scope in ('ALL_A',SCOPE[code[-2:]]):
             result[scope].update(metrics)
-    publish(db,day,'funds',result)
+    for code in stocks.keys()-active:
+        symbol = code[-2:].lower()+code[:6]
+        details.append((day,symbol,SCOPE[code[-2:]],board_for(symbol),labels.get(symbol,'未分类'),
+                        0,0,0,0,0,0,0,None))
+    for scope, metrics in result.items():
+        codes = active if scope == 'ALL_A' else {code for code in active if SCOPE[code[-2:]] == scope}
+        if not codes <= sides.keys():
+            for k in BUCKETS:
+                metrics.pop(k+'_in_minor', None)
+                metrics.pop(k+'_out_minor', None)
+        metrics['sides_complete'] = int(codes <= sides.keys())
+    with db:
+        db.execute('''CREATE TABLE IF NOT EXISTS vra_stock_flow (
+            trade_date TEXT, symbol TEXT, scope_id TEXT, board TEXT, industry TEXT,
+            net_minor INTEGER, super_net_minor INTEGER, large_net_minor INTEGER,
+            super_amount_minor INTEGER, large_amount_minor INTEGER, small_amount_minor INTEGER,
+            retail_amount_minor INTEGER, return_pct REAL, PRIMARY KEY(trade_date,symbol)) WITHOUT ROWID''')
+        db.execute('DELETE FROM vra_stock_flow WHERE trade_date=?', (day,))
+        db.executemany('INSERT INTO vra_stock_flow VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',details)
+        publish(db,day,'funds',result)
+    if day == today and sides.keys() != active:
+        raise ValueError(f'逐股净额与行业资金已归档；当日单边买卖明细只核齐 {len(sides)}/{len(active)}')
 
 
 def collect(kind, day):
     with sqlite3.connect(ROOT/'data/market.sqlite') as db:
+        if kind == 'funds' and db.execute('SELECT 1 FROM stock_money_flow_daily WHERE trade_date=? LIMIT 1',(day,)).fetchone():
+            return
         errors = []
         for fn in ([style,distribution] if kind=='structure' else [funds]):
             try:
@@ -168,6 +238,14 @@ def collect(kind, day):
                 errors.append(str(exc))
         if errors:
             raise ValueError('；'.join(errors))
+
+
+def collect_fund_range(start, end):
+    with sqlite3.connect(ROOT/'data/market.sqlite') as db:
+        days = [row[0] for row in db.execute("SELECT day FROM calendar_day WHERE calendar_code='SSE' "
+                "AND session IN ('full','half') AND day BETWEEN ? AND ? ORDER BY day DESC", (start,end))]
+    for day in days:
+        collect('funds',day)
 
 
 if __name__=='__main__':

@@ -36,14 +36,14 @@ export function useMarketSync() {
     return () => { ac.abort(); clearTimeout(timer); };
   }, [status?.running]);
 
-  const start = useCallback(async (scope: SyncScope) => {
+  const start = useCallback(async (scope: SyncScope, flowDate?: string) => {
     if (pending.current || status?.running) return;
     pending.current = true;
     seq.current++;
     setStarting(true);
     setMessage("");
     try {
-      const res = await backend.triggerMarketSync(scope);
+      const res = await backend.triggerMarketSync(scope, flowDate);
       setStatus(res.status);
       setMessage(res.message);
     } catch (error) {
