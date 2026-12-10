@@ -15,7 +15,7 @@ import { listViews, runView, runViewAction } from "../src/views.ts";
 import { createApiServer } from "../src/api.ts";
 import { API_COOKIE } from "../src/brand.ts";
 import { assistantTools, ledgerInsertMany, repoRootFromHere, type ServiceContext } from "../src/service.ts";
-import { LegacyData, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
+import { LegacyData, closeIdleLegacyReaders, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
 import { marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
 import { dailyReview } from "../src/finance/legacy/review.ts";
 import { marketFlows, largeNet, key } from "../src/finance/legacy/market.ts";
@@ -36,7 +36,10 @@ const sig=new AbortController().signal;
 
 function context(t:TestContext):ServiceContext {
   const dataRoot=fs.mkdtempSync(path.join(os.tmpdir(),"legacy-views-"));
-  t.after(()=>fs.rmSync(dataRoot,{recursive:true,force:true}));
+  t.after(()=>{
+    closeIdleLegacyReaders();
+    fs.rmSync(dataRoot,{recursive:true,force:true});
+  });
   return {repoRoot,dataRoot,python:process.env.VRA_PYTHON ?? process.env.PYTHON ?? "python3",node:process.execPath};
 }
 function useRoot(t:TestContext,root:string) {
@@ -266,6 +269,62 @@ test("原档资金保留；逐日披露价差与单边证据，待重试不改�
   assert.match(review.kpi.flow_note ?? '',/资金.*未独立核实.*1\/1/);
   const trends=await marketTrends(ctx,{from:'2026-12-04',to:'2026-12-07',market:'SSE',overlays:'flow'});
   assert.match(trends.meta.gaps.join('；'),/1\/2 个交易日.*其中 1 日有差异/);
+});
+
+test("funds reads committed rows during a spilling transaction, invalidates on commit, and survives rollback", async t => {
+  let writer: DatabaseSync | undefined;
+  t.after(()=>writer?.close());
+  const {ctx,sqlite}=fixture(t,"unused");
+  const db=writer=new DatabaseSync(sqlite);
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA cache_size=5; PRAGMA cache_spill=ON;
+    INSERT INTO index_daily VALUES ('000001.SH','2026-12-07');
+    CREATE TABLE market_money_flow_daily(trade_date,dimension,scope_id,net_minor,super_net_minor,large_net_minor);
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+      super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+    INSERT INTO market_money_flow_daily VALUES ('2026-12-04','market','SSE_A',100,50,50),('2026-12-07','market','SZSE_A',300,100,200);
+    INSERT INTO stock_money_flow_daily VALUES ('2026-12-04','sh600001','SSE_A','SSE_MAIN_A','行业',100,50,50,600,600,0,0,1),
+      ('2026-12-07','sz000001','SZSE_A','SZSE_MAIN_A','行业',300,100,200,900,900,0,0,2);
+    CREATE TABLE spill(bytes);
+    WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i+1 FROM n WHERE i<100) INSERT INTO spill SELECT zeroblob(4096) FROM n;`);
+  const read = async (date: string, market: string, value: number, symbol: string) => {
+    const flow = await moneyFlow(ctx,{date,market,industry:"行业"});
+    assert.equal(flow.meta.available,true);
+    assert.equal(flow.meta.resolved_date,date);
+    assert.equal(flow.kpis.total_net,value);
+    assert.equal(flow.kpis.large_net,value);
+    assert.equal(flow.boards[0]?.large_net,value);
+    assert.equal(flow.industries[0]?.large_net,value);
+    assert.equal(flow.drilldown?.top_buy[0]?.symbol,symbol);
+    assert.equal(flow.drilldown?.top_buy[0]?.large_net,value);
+  };
+  const prior = () => read("2026-12-04","SSE",1,"sh600001");
+  const other = (value: number) => read("2026-12-07","SZSE",value,"sz000001");
+  const revise = () => db.exec(`BEGIN IMMEDIATE;
+    UPDATE market_money_flow_daily SET net_minor=net_minor+500,large_net_minor=large_net_minor+500 WHERE scope_id='SZSE_A';
+    UPDATE stock_money_flow_daily SET net_minor=net_minor+500,large_net_minor=large_net_minor+500 WHERE scope_id='SZSE_A';
+    UPDATE spill SET bytes=randomblob(4096);`);
+  await prior();
+  revise();
+  await other(3); // first access to this date/market, after the transaction spilled
+  await prior();
+  db.exec("ROLLBACK");
+  await other(3);
+  revise();
+  await other(3);
+  // Commit between two distinct SELECTs of the same logical view read.
+  const pinned=new LegacyData(ctx,true);
+  try {
+    assert.equal(pinned.all("SELECT net_minor FROM market_money_flow_daily WHERE scope_id=?",["SZSE_A"])[0]?.net_minor,300);
+    db.exec("COMMIT");
+    assert.equal(pinned.all("SELECT net_minor FROM stock_money_flow_daily WHERE scope_id=?",["SZSE_A"])[0]?.net_minor,300);
+  } finally { pinned.close(); }
+  await other(8); // unchanged query key and TTL, but a newer committed snapshot
+  await prior();
+  const missing=await moneyFlow(ctx,{date:"2026-12-07",market:"BSE",industry:"行业"});
+  assert.equal(missing.meta.available,true);
+  assert.equal(missing.kpis.total_net,null);
+  assert.deepEqual(missing.industries,[]);
+  assert.ok(missing.meta.gaps.includes("所选交易日缺少市场四档资金归档"));
 });
 
 // Opt-in: a local backup of market.sqlite with the three-day --audit-close applied.

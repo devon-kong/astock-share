@@ -5,10 +5,9 @@ from datetime import date, datetime
 from decimal import Decimal
 from urllib.parse import parse_qs, urlparse
 import json
-import sqlite3
 
 from .daily_breadth import read_record, tencent_quotes
-from .pipeline import snapshot
+from .pipeline import open_market_writer, snapshot
 from .sina_incremental import HISTORY, SIDES, dated_row, same_day_side, universe_evidence
 from .sources import Snapshot
 
@@ -117,7 +116,7 @@ def audit_published(database, raw, start, end):
 
     if date.fromisoformat(start).isoformat() != start or date.fromisoformat(end).isoformat() != end or start > end:
         raise ValueError('审计需要明确的 YYYY-MM-DD 起止日期')
-    with closing(sqlite3.connect(database.resolve().as_uri()+'?mode=rw', uri=True)) as db, db:
+    with closing(open_market_writer(database)) as db, db:
         db.execute('PRAGMA foreign_keys = ON')
         db.execute('BEGIN IMMEDIATE')
         days = sessions(db,start,end)

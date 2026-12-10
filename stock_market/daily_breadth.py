@@ -7,6 +7,7 @@ Subsequent runs check the saved files and work offline.
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -15,7 +16,7 @@ import sqlite3
 from statistics import median
 
 from .national_breadth_source import API, SCOPES, dabanke_counts, full_day_suspensions
-from .pipeline import BREADTH, snapshot
+from .pipeline import BREADTH, open_market_writer, snapshot
 from .sources import ROOT, Snapshot, atomic_bytes, get, read_archive
 
 DIRECTORY = ROOT / 'data/raw/daily-breadth'
@@ -231,7 +232,8 @@ if __name__ == '__main__':
     parser.add_argument('day')
     parser.add_argument('--apply', action='store_true', help='写入 SQLite 的三个交易所涨跌家数')
     args = parser.parse_args()
-    mode = 'rw' if args.apply else 'ro'
-    with sqlite3.connect((ROOT / 'data/market.sqlite').as_uri() + '?mode=' + mode, uri=True) as db:
+    path = ROOT / 'data/market.sqlite'
+    connection = open_market_writer(path) if args.apply else sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)
+    with closing(connection) as db, db:
         result = (ingest if args.apply else collect)(db, args.day)
     print(json.dumps(result['by_scope'], ensure_ascii=False))

@@ -62,8 +62,9 @@ except Exception as primary_error:
     raise RuntimeError("当日市场汇总已补齐，完整行业归档仍有缺口") from primary_error`;
 }
 const stockFlow = `import sys
+from contextlib import closing
 from stock_market.money_flow import ROOT,connect_db,refresh
-with connect_db(ROOT/'data/market.sqlite') as db:
+with closing(connect_db(ROOT/'data/market.sqlite')) as db, db:
     refresh(db,*sys.argv[1:3],rolling=len(sys.argv)==3,force=len(sys.argv)>3)`;
 const financeCode = `
 import sys

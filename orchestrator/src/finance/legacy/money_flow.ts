@@ -77,7 +77,7 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
   abort?.throwIfAborted();
   const requested=dayParam(q.date), market=marketParam(q.market);
   const signal=choice(q.signal,["net","gross_in","margin_buy"] as const,"net"), horizon=choice(q.horizon,["same_day","next_day"] as const,"same_day");
-  const d=new LegacyData(ctx);
+  const d=new LegacyData(ctx,true);
   try {
     const {day,days,at,nav}=d.session(requested), date=day ?? "";
     const from=days[Math.max(0,at-252)] ?? "";
@@ -106,23 +106,6 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
     const trend_20d=dates.map(dt=>({date:dt,large_net:largeNet(fund(dt,market)),total_net:totalNet(fund(dt,market)),index_pct:ret(dt,market)}));
     const load=connectData(d,dates[0] ?? "",date);
     const latest_rows=day ? load(day) : [];
-    let live_supplement_note:string|null=null;
-    if (day && day === chinaDay() && !requested && latest_rows.some(r=>r.turnover===null || r.buy_sell_status==="missing")) {
-      const wantsSouth=latest_rows.slice(2).some(r=>r.turnover===null || r.buy_sell_status==="missing");
-      const wantsNorth=latest_rows.slice(0,2).some(r=>r.turnover===null);
-      const [south,north]=await Promise.all([wantsSouth ? connectEndpoint(ctx,"em_southbound_flow",{channel:"sh",page_size:5},abort).then(async sh=>[...sh,...await connectEndpoint(ctx,"em_southbound_flow",{channel:"sz",page_size:5},abort)]) : [],wantsNorth ? connectEndpoint(ctx,"ths_hsgt_realtime",{},abort) : []]);
-      let supplemented=false;
-      for(const [i,ch] of [[2,"sh"],[3,"sz"]] as const) {
-        const r=latest_rows[i]!;
-        const metric=(f:string)=>{const n=num(south.find(e=>e.period===date && e.record_key===`${date}|${ch}` && e.field===f)?.value);return n===null ? null : n*1e6;};
-        if(r.turnover===null) { const n=metric("southbound_turnover"); if(n!==null) {r.turnover=n; supplemented=true;} }
-        const b=metric("southbound_buy"),s=metric("southbound_sell"),n=metric("southbound_net_buy");
-        if(r.buy_sell_status==="missing" && b!==null && s!==null && n!==null) {Object.assign(r,{buy:b,sell:s,net:n,buy_sell_status:"available"});supplemented=true;}
-      }
-      live_supplement_note=supplemented ? "南向缺项使用东财同交易日披露补充；仅内存，未回写旧库。" : "注册实时端点未提供可补齐的同日收盘字段；历史归档不变。";
-      if(north.length) live_supplement_note+=" 同花顺分钟净买入不等同于官方收盘披露，未替代北向字段。";
-    }
-    const connect=dates.map(dt=>connectDay(dt===day ? latest_rows : load(dt)));
     const byQuality=flowQualityRange(d,from,date,SCOPE[market]);
     const flow_quality=byQuality.get(date) ?? null;
     const completeSides=(dt:string, quality=byQuality.get(dt))=>
@@ -167,7 +150,27 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
     if (flowRetryPending(d,date)) d.gap('该日新浪资金仍待重试；如显示数值，为上次已归档版本或已对账的净额，缺失的单边不会补算。');
     if (dates.slice(-5).some(dt=>!fund(dt,market)?.supplemental && !byQuality.has(dt)))
       d.gap('近五日若缺独立逐股日行情，板块涨跌幅及超额收益留空；不使用新浪资金表的报价计算。');
-    return {meta:d.meta(requested,day,days),flow_quality,market,latest_flow_date,latest_detail_date,calendar_nav:nav,plain_summary:{headline,bullets,source_note,caliber_note:"大单为新浪超大单与大单之和；相关系数为历史配对统计，不代表因果或投资建议。"},
+    const meta=d.meta(requested,day,days);
+    // Do not pin the WAL while waiting for live, optional north/south-bound data.
+    d.close();
+    let live_supplement_note:string|null=null;
+    if (day && day === chinaDay() && !requested && latest_rows.some(r=>r.turnover===null || r.buy_sell_status==="missing")) {
+      const wantsSouth=latest_rows.slice(2).some(r=>r.turnover===null || r.buy_sell_status==="missing");
+      const wantsNorth=latest_rows.slice(0,2).some(r=>r.turnover===null);
+      const [south,north]=await Promise.all([wantsSouth ? connectEndpoint(ctx,"em_southbound_flow",{channel:"sh",page_size:5},abort).then(async sh=>[...sh,...await connectEndpoint(ctx,"em_southbound_flow",{channel:"sz",page_size:5},abort)]) : [],wantsNorth ? connectEndpoint(ctx,"ths_hsgt_realtime",{},abort) : []]);
+      let supplemented=false;
+      for(const [i,ch] of [[2,"sh"],[3,"sz"]] as const) {
+        const r=latest_rows[i]!;
+        const metric=(f:string)=>{const n=num(south.find(e=>e.period===date && e.record_key===`${date}|${ch}` && e.field===f)?.value);return n===null ? null : n*1e6;};
+        if(r.turnover===null) { const n=metric("southbound_turnover"); if(n!==null) {r.turnover=n; supplemented=true;} }
+        const b=metric("southbound_buy"),s=metric("southbound_sell"),n=metric("southbound_net_buy");
+        if(r.buy_sell_status==="missing" && b!==null && s!==null && n!==null) {Object.assign(r,{buy:b,sell:s,net:n,buy_sell_status:"available"});supplemented=true;}
+      }
+      live_supplement_note=supplemented ? "南向缺项使用东财同交易日披露补充；仅内存，未回写旧库。" : "注册实时端点未提供可补齐的同日收盘字段；历史归档不变。";
+      if(north.length) live_supplement_note+=" 同花顺分钟净买入不等同于官方收盘披露，未替代北向字段。";
+    }
+    const connect=dates.map(dt=>connectDay(dt===day ? latest_rows : load(dt)));
+    return {meta,flow_quality,market,latest_flow_date,latest_detail_date,calendar_nav:nav,plain_summary:{headline,bullets,source_note,caliber_note:"大单为新浪超大单与大单之和；相关系数为历史配对统计，不代表因果或投资建议。"},
       kpis:{large_net:large,total_net:total,margin_net:chosen.margin_net,margin_date:chosen.margin_date,index_name:INDEX[FLOW_REP[market]].name,index_pct:ret(date,market),streak_days,large_ratio_pct:pct(large,turnover)},
       trend_20d,tiers:{rows:tiersRows,gross_coverage_note},markets:mkt,connect_trend:{dates,north_turnover:connect.map(r=>r.north_turnover),north_net:connect.map(r=>r.north_net),south_turnover:connect.map(r=>r.south_turnover),south_net:connect.map(r=>r.south_net),latest_rows,live_supplement_note},...details,
       correlation:{signal,horizon,benchmarks,scatter_benchmark,points:observations(scatter_benchmark.code)}};

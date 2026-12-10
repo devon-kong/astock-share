@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { spawn } from "node:child_process";
 import { serviceContext, ServiceError, type ServiceContext } from "../../service.ts";
@@ -67,6 +68,62 @@ export function readJson(file: string): unknown {
   return cached(`json:${file}`, () => JSON.parse(fs.readFileSync(file,"utf8")) as unknown);
 }
 
+// data_version is local to a connection, so keep a reader between nearby requests.
+// Do not cache across a reopen (including replacement of the main file).
+interface MarketReader {
+  db: DatabaseSync;
+  id: number;
+  identity: string;
+  users: number;
+  idle?: NodeJS.Timeout;
+}
+const readers = new Map<string, MarketReader>();
+let readerId = 0;
+function acquireReader(file: string): MarketReader {
+  const { dev, ino } = fs.statSync(file, { bigint: true });
+  const identity = `${dev}:${ino}`;
+  let reader = readers.get(file);
+  if (reader && reader.identity !== identity) {
+    // The main file was replaced (offline compact/migration). Never serve the
+    // old inode; close it now if idle, otherwise its last user closes it.
+    if (reader.users === 0) closeReader(file, reader);
+    reader = undefined;
+  }
+  if (!reader) {
+    let db: DatabaseSync;
+    try {
+      // No CREATE, and no application writes. A read/write-capable handle lets
+      // SQLite checkpoint and remove WAL sidecars on last close when permitted.
+      db = new DatabaseSync(new URL("?mode=rw", pathToFileURL(file)));
+    } catch {
+      db = new DatabaseSync(file,{ readOnly: true });
+    }
+    try { db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=300"); }
+    catch (e) { db.close(); throw e; }
+    reader = {db, identity, id: ++readerId, users: 0};
+    readers.set(file, reader);
+  }
+  clearTimeout(reader.idle);
+  reader.users++;
+  return reader;
+}
+function closeReader(file: string, reader: MarketReader): void {
+  clearTimeout(reader.idle);
+  if (readers.get(file) === reader) readers.delete(file);
+  reader.db.close();
+}
+function releaseReader(file: string, reader: MarketReader): void {
+  if (--reader.users !== 0) return;
+  reader.idle = setTimeout(() => closeReader(file,reader), 25_000).unref();
+}
+// Flush idle handles before removing a disposable root (Windows locks open files).
+export function closeIdleLegacyReaders(): void {
+  for (const [file,reader] of readers) if (!reader.users) closeReader(file,reader);
+}
+function dataVersion(db: DatabaseSync) {
+  return db.prepare("PRAGMA data_version").get()!.data_version;
+}
+
 export interface LegacyMeta {
   available: boolean;
   db_latest_day: string | null;
@@ -83,9 +140,12 @@ export class LegacyData {
   readonly sqliteExists: boolean;
   readonly pythonExists: boolean;
   readonly unlocksExists: boolean;
-  private db: DatabaseSync | null = null;
+  private reader: MarketReader | null = null;
+  private inSnapshot = false;
+  private snapshotVersion: SQLOutputValue | undefined;
   readonly ctx: ServiceContext;
-  constructor(ctx: ServiceContext) {
+  // A pinned snapshot must be closed before the caller yields to async work.
+  constructor(ctx: ServiceContext, snapshot = false) {
     this.ctx = ctx;
     this.paths = legacyPaths(ctx.repoRoot,ctx);
     this.syncFile = syncStore(this.paths.sqlite);
@@ -95,9 +155,15 @@ export class LegacyData {
     if (!this.sqliteExists) this.gap("缺少可读的 data/market.sqlite");
     else {
       try {
-        this.db = new DatabaseSync(this.paths.sqlite,{ readOnly: true });
-        this.db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=300");
-        this.db.prepare("SELECT name FROM sqlite_schema LIMIT 1").get();
+        const { db } = this.reader = acquireReader(this.paths.sqlite);
+        if (snapshot) {
+          db.exec("BEGIN");
+          this.inSnapshot = true;
+        }
+        // BEGIN is deferred. A real read pins the SQLite snapshot before its
+        // version is sampled, including when all application queries are cached.
+        db.prepare("SELECT name FROM sqlite_schema LIMIT 1").get();
+        if (snapshot) this.snapshotVersion = dataVersion(db);
       } catch { this.close(); this.gap("历史 SQLite 无法读取"); }
     }
     if (!this.unlocksExists) this.gap("缺少 data/calendar-unlocks.json");
@@ -106,15 +172,23 @@ export class LegacyData {
     if (!this.pythonExists) this.gap("项目 Python 不可执行");
   }
   gap(s: string) { if (!this.gaps.includes(s)) this.gaps.push(s); }
-  close() { this.db?.close(); this.db = null; }
-  get available() { return this.db !== null; }
+  close() {
+    const reader = this.reader;
+    if (!reader) return;
+    this.reader = null;
+    try { if (this.inSnapshot) reader.db.exec("ROLLBACK"); }
+    finally { releaseReader(this.paths.sqlite, reader); }
+  }
+  get available() { return this.reader !== null; }
   all(sql: string, args: SQLInputValue[] = [], label = "历史 SQLite 查询", ttl = 25_000): Row[] {
-    const db = this.db;
-    if (!db) return [];
+    const reader = this.reader;
+    if (!reader) return [];
     // ONLY fixed application SQL; user arguments must be bound, never interpolated.
     try {
-      const run = () => db.prepare(sql).all(...args);
-      return ttl ? cached(`${this.paths.sqlite}\0${sql}\0${JSON.stringify(args)}`,run,ttl) : run();
+      const run = () => reader.db.prepare(sql).all(...args);
+      if (!ttl) return run();
+      const version = this.snapshotVersion ?? dataVersion(reader.db);
+      return cached(`sqlite:${reader.id}:${version}\0${sql}\0${JSON.stringify(args)}`,run,ttl);
     } catch { this.gap(`${label}不可用`); return []; }
   }
   days() {

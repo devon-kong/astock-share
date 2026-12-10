@@ -6,6 +6,7 @@ import sys
 import threading
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from decimal import Decimal
@@ -16,6 +17,7 @@ from stock_market.daily_breadth import API, SCOPE, official_anchors, prices, rep
 from stock_market.daily_structure import style_returns
 from stock_market.money_flow import BUCKETS, board_for, cents, close_amounts, industries
 from stock_market.national_breadth_source import full_day_suspensions
+from stock_market.pipeline import open_market_writer
 from stock_market.sources import ROOT, atomic_bytes, get, read_record
 
 DIRECTORY = ROOT / 'data/raw/review-close'
@@ -241,7 +243,7 @@ def funds(db, day):
 
 
 def collect(kind, day):
-    with sqlite3.connect(ROOT/'data/market.sqlite') as db:
+    with closing(open_market_writer(ROOT/'data/market.sqlite')) as db, db:
         if kind == 'funds' and db.execute('SELECT 1 FROM stock_money_flow_daily WHERE trade_date=? LIMIT 1',(day,)).fetchone():
             return
         errors = []

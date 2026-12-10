@@ -2,6 +2,7 @@
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
@@ -505,7 +506,7 @@ def main():
             print(day, result, flush=True)
         return
     args.start = args.start or '2025-01-01'
-    with connect_db(ROOT/'data/market.sqlite') as db:
+    with closing(connect_db(ROOT/'data/market.sqlite')) as db, db:
         if args.capture:
             refresh(db,args.start,args.end,force=args.recheck)
         else:

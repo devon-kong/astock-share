@@ -30,14 +30,34 @@ def snapshot(db, record):
                       (record.url, record.digest)).fetchone()[0]
 
 
+def open_market_writer(path, *, create=False):
+    db = sqlite3.connect(path) if create else sqlite3.connect(path.resolve().as_uri()+'?mode=rw', uri=True)
+    try:
+        # Enable on the existing database before the first writer transaction.
+        # A bulk replay must not take an exclusive main-file lock on cache spill.
+        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            raise sqlite3.OperationalError('market.sqlite could not enable WAL')
+        # Keep SQLite's default passive autocheckpoint; trim a reused journal
+        # after a large batch. This is not a limit on the active transaction.
+        db.execute('PRAGMA journal_size_limit=8388608')
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
 def connect_db(path):
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path)
-    db.execute('PRAGMA foreign_keys = ON')
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='source_snapshot'").fetchone():
-        db.executescript(SCHEMA.read_text())
-    db.execute(BREADTH_VIEW.read_text())
-    return db
+    db = open_market_writer(path, create=True)
+    try:
+        db.execute('PRAGMA foreign_keys = ON')
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='source_snapshot'").fetchone():
+            db.executescript(SCHEMA.read_text())
+        db.execute(BREADTH_VIEW.read_text())
+        return db
+    except BaseException:
+        db.close()
+        raise
 
 
 def calendar_dates(end):
