@@ -13,12 +13,12 @@ from decimal import Decimal
 from statistics import median
 
 import requests
-from stock_market.daily_breadth import API, SCOPE, official_anchors, prices, report_rows, tencent_quotes
+from stock_market.daily_breadth import API, SCOPE, official_anchors, prices, read_record, report_rows, tencent_quotes
 from stock_market.daily_structure import style_returns
 from stock_market.money_flow import BUCKETS, board_for, cents, close_amounts, industries
 from stock_market.national_breadth_source import full_day_suspensions
 from stock_market.pipeline import open_market_writer
-from stock_market.sources import ROOT, atomic_bytes, get, read_record
+from stock_market.sources import ROOT, atomic_bytes, get
 
 DIRECTORY = ROOT / 'data/raw/review-close'
 FLOWS = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_lscjfb'

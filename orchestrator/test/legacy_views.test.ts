@@ -17,8 +17,8 @@ import { API_COOKIE } from "../src/brand.ts";
 import { assistantTools, ledgerInsertMany, repoRootFromHere, type ServiceContext } from "../src/service.ts";
 import { LegacyData, closeIdleLegacyReaders, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
 import { marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
-import { dailyReview } from "../src/finance/legacy/review.ts";
-import { marketFlows, largeNet, key } from "../src/finance/legacy/market.ts";
+import { applyPoolBuckets, dailyReview } from "../src/finance/legacy/review.ts";
+import { flowArchive, fundamentals, marketFlows, largeNet, key } from "../src/finance/legacy/market.ts";
 import { marketTrends } from "../src/finance/legacy/trends.ts";
 import { moneyFlow } from "../src/finance/legacy/money_flow.ts";
 import { macroCalendar } from "../src/finance/legacy/calendar.ts";
@@ -736,4 +736,188 @@ test("legacy routes and the three Beijing-time slots are registered",()=>{
   assert.deepEqual(FINANCE_SCHEDULE.jobs.filter(j=>j.id.startsWith("legacy_sync")).map(j=>[j.id,j.at,j.defaultEnabled]),[
     ["legacy_sync_disclosure_am","08:30",true],["legacy_sync_close","16:00",true],["legacy_sync_disclosure_pm","18:30",true],
   ]);
+});
+
+test("已审计逐股归档只补历史缺口：宽度、行业五日和成交额榜可复算，未来日期拒绝", async t => {
+  const { ctx, sqlite } = fixture(t, "#!/bin/sh\nexit 0\n");
+  const db = new DatabaseSync(sqlite);
+  const days = ["2025-06-02","2025-06-03","2025-06-04","2025-06-05","2025-06-06","2025-06-09"];
+  try {
+    for (const day of days) db.prepare("INSERT INTO calendar_day VALUES('SSE',?,'full')").run(day);
+    db.exec(`CREATE TABLE market_daily(trade_date,scope_id,metric,value,status);
+      CREATE TABLE market_breadth_daily(trade_date,scope_id,listed_count,up_count,down_count,flat_count,comparable_count,up_ratio);
+      CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+        super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+      CREATE TABLE sina_flow_quality(trade_date,scope_id,traded_count,price_differences,tencent_compared,tencent_differences,
+        same_day_sides,side_amount_differences,valuation_snapshot_id,source_through);
+      CREATE TABLE vra_review_close(trade_date,kind,payload,PRIMARY KEY(trade_date,kind));`);
+    const metric = db.prepare("INSERT INTO market_daily VALUES(?,?,?,?,'observed')");
+    const breadth = db.prepare("INSERT INTO market_breadth_daily VALUES(?,?,?,?,?,?,?,?)");
+    const stock = db.prepare("INSERT INTO stock_money_flow_daily VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    const quality = db.prepare("INSERT INTO sina_flow_quality VALUES(?,?,?,?,?,?,?,?,?,?)");
+    for (const day of days) {
+      for (const scope of ["SSE_A","SZSE_A","BSE_TOTAL"]) {
+        metric.run(day,scope,"turnover",500_000_000_000);
+        metric.run(day,scope,"total_cap",10_000_000_000_000);
+        metric.run(day,scope,"float_cap",8_000_000_000_000);
+        breadth.run(day,scope,12,null,null,null,null,null);
+      }
+      let n=0;
+      for (const [scope,symbol] of [["SSE_A","sh600001"],["SSE_A","sh600002"],["SSE_A","sh600003"],["SSE_A","sh600004"],["SSE_A","sh600005"],["SSE_A","sh600006"],
+        ["SZSE_A","sz000001"],["SZSE_A","sz000002"],["SZSE_A","sz000003"],["SZSE_A","sz000004"],["SZSE_A","sz000005"],["SZSE_A","sz000006"]] as const) {
+        n++;
+        stock.run(day,symbol,scope,scope,"测试行业",100,40,60,1_000_000_000,1_000_000_000,1_000_000_000,1_000_000_000,n);
+      }
+      stock.run(day,"sh600007","SSE_A","SSE_A","未分类",100,40,60,1_000_000_000,1_000_000_000,1_000_000_000,1_000_000_000,6.5);
+      for (const [scope,count] of [["SSE_A",7],["SZSE_A",6]] as const)
+        quality.run(day,scope,count,0,0,0,0,0,1,"2025-06-10T00:00:00Z");
+    }
+    db.prepare("INSERT INTO vra_review_close VALUES(?,?,?)").run("2025-06-09","shortline_facts",JSON.stringify({
+      limit_up:53,limit_down:7,broken:21,broken_rate:0.284,highest_board:5,boards:{1:38,2:10,3:3,4:1,5:1},
+      promotion_base:95,promotion_promoted:10,promotion_rate:0.105,money_effect_sample:108,
+      money_effect_median_ret:-0.56,deep_loss5:12,dragon_rows:69,dragon_stocks:59,fetched_at:"2025-06-09T15:40:00+08:00",
+    }));
+  } finally { db.close(); }
+
+  const review = await dailyReview(ctx, { date: "2025-06-09", market: "ALL" });
+  assert.equal(review.stock_dist.source, "stock_archive");
+  assert.equal(review.stock_dist.counts_source, "stock_archive");
+  const sse = review.market_compare.find(x => x.market === "SSE")!;
+  assert.equal(sse.up_count, 7);
+  assert.equal(sse.down_count, 0);
+  assert.equal(sse.comparable_count, 7);
+  assert.equal(review.stock_dist.rows.find(x => x.scope === "HS_ALL")?.median_pct, 6.5);
+  assert.equal(review.kpi.median_pct, 6.5);
+  assert.ok(review.industry_perf.day_top.length > 0);
+  assert.ok(review.industry_perf.day_top[0]!.ew_5d_pct !== null, "五日等权需要 5 个交易日的同口径行业窗口");
+  assert.equal(review.history_flows.available, true);
+  assert.equal(review.history_flows.unclassified, 1);
+  assert.equal(review.history_flows.turnover_top.length, 13);
+  assert.equal(review.history_flows.turnover_top.some(x => x.symbol === "sh600007" && x.industry === null), true);
+  assert.equal(review.history_flows.net_outflow.length, 0, "单向上涨市场不能把最小的正流入列为流出");
+  assert.match(review.industry_perf.note, /未分类 1 只/);
+  assert.equal(review.history_flows.buckets.length, 23);
+  assert.equal(review.history_flows.buckets.find(x => x.key === 11)!.count, 0);
+  assert.equal(review.history_flows.bucket_covered, 13);
+  assert.equal(review.history_flows.limit_pool_available, true);
+  assert.equal(review.history_flows.bucket_exclusive, false);
+  assert.equal(review.history_flows.limit_pool_scope, "ALL_A");
+  assert.equal(review.history_flows.buckets.find(x => x.key === 5)!.count, 1, "5% 应落在 5~6 档");
+  assert.equal(review.history_flows.buckets.find(x => x.key === 10)!.count, 3, "10/11/12% 应落在 >9% 档，不冒充涨停");
+  assert.equal(review.shortline_history.available, true);
+  assert.equal(review.shortline_history.limit_up, 53);
+  assert.equal(review.shortline_history.dragon_stocks, 59);
+  assert.deepEqual(review.shortline_history.boards.map(x => [x.board, x.count]), [[1,38],[2,10],[3,3],[4,1],[5,1]]);
+  assert.equal(review.meta.gaps.some(g => /本地 PIT/.test(g)), true);
+  const partialDb = new DatabaseSync(sqlite);
+  partialDb.exec("DELETE FROM sina_flow_quality WHERE trade_date='2025-06-04'");
+  partialDb.close();
+  const partial = await dailyReview(ctx, { date: "2025-06-09", market: "ALL" });
+  assert.equal(partial.industry_perf.day_top[0]!.ew_5d_pct, null, "缺一天审计不能让整窗五日等权通过");
+  assert.match(partial.industry_perf.note, /4\/5/);
+
+  const scopeDb = new DatabaseSync(sqlite);
+  scopeDb.exec("DELETE FROM sina_flow_quality WHERE trade_date='2025-06-09' AND scope_id='SZSE_A'");
+  scopeDb.close();
+  const checkDb = new DatabaseSync(sqlite);
+  assert.equal(checkDb.prepare("SELECT count(*) n FROM sina_flow_quality WHERE trade_date='2025-06-09' AND scope_id='SZSE_A'").get()!.n, 0);
+  checkDb.close();
+  const oneScope = await dailyReview(ctx, { date: "2025-06-09", market: "ALL" });
+  assert.equal(oneScope.market_compare.find(x => x.market === "SSE")!.up_count, 7, "SSE 自己的审计仍可用");
+  assert.equal(oneScope.market_compare.find(x => x.market === "SZSE")!.up_count, null, "SZSE 缺审计不能借 SSE 的");
+  assert.equal(oneScope.industry_perf.day_top[0]?.ew_5d_pct ?? null, null, "单所缺审计不能让沪深行业窗口通过");
+  await assert.rejects(dailyReview(ctx, { date: "2099-01-01" }), /未来日期/);
+  await assert.rejects(dailyReview(ctx, { date: "2020-01-01" }), /早于归档起点/);
+});
+
+test("21档与涨跌停池分开展示；不做无个券交集的扣减，分所不混入全国池", () => {
+  const keys = Array.from({length:23},(_,i)=>11-i);
+  const counts: Record<number,number> = {11:0,10:8,9:0,8:0,7:0,6:0,5:0,4:0,3:0,2:0,1:0,0:0,"-1":0,"-2":0,"-3":0,"-4":0,"-5":0,"-6":0,"-7":0,"-8":0,"-9":0,"-10":3,"-11":0};
+  const flows = { available:true, stocks:11, buckets:keys.map(key=>({key,label:String(key),count:counts[key] ?? 0})),
+    bucket_covered:11, bucket_unknown:0, bucket_scope:"ALL", bucket_sample:11, bucket_exclusive:false,
+    limit_pool_scope:null, limit_pool_available:false, note:"base" };
+  const all = applyPoolBuckets(flows, {available:true,date:"2026-12-09",limit_up:5,limit_down:2}, "ALL", "2026-12-09");
+  assert.equal(all.bucket_exclusive, false, "没有个券交集证据，不能宣称互斥");
+  assert.equal(all.limit_pool_available, true);
+  assert.equal(all.limit_pool_scope, "ALL_A");
+  assert.equal(all.buckets.find(x=>x.key===11)!.count, 0, "独立池不塞进21档");
+  assert.equal(all.buckets.find(x=>x.key===10)!.count, 8, "不按数量误扣 >9% 档");
+  assert.equal(all.buckets.find(x=>x.key===-10)!.count, 3, "不按数量误扣 <-9% 档");
+  assert.equal(all.buckets.reduce((n,b)=>n+b.count,0), 11);
+  const sse = applyPoolBuckets(flows, {available:true,date:"2026-12-09",limit_up:5,limit_down:2}, "SSE", "2026-12-09");
+  assert.equal(sse.bucket_exclusive, false);
+  assert.equal(sse.limit_pool_scope, null);
+  assert.equal(sse.buckets.find(x=>x.key===10)!.count, 8);
+});
+
+test("含 ALL_A 的 flow_day 按三所严格校验且命中不扫逐股；单日坏缓存在按日回退", async t => {
+  const { ctx, sqlite } = fixture(t, "#!/bin/sh\nexit 0\n");
+  const day = "2026-12-09", other = "2026-12-08";
+  const db = new DatabaseSync(sqlite);
+  db.exec(`CREATE TABLE market_daily(trade_date,scope_id,metric,value,status);
+    CREATE TABLE market_breadth_daily(trade_date,scope_id,listed_count,up_count,down_count,flat_count,comparable_count,up_ratio);
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,industry,return_pct,super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor);
+    CREATE TABLE sina_flow_quality(trade_date,scope_id,traded_count);
+    CREATE TABLE vra_review_close(trade_date,kind,payload,PRIMARY KEY(trade_date,kind));
+    CREATE TABLE review_fact_revision(trade_date,version,PRIMARY KEY(trade_date));`);
+  const q = db.prepare("INSERT INTO sina_flow_quality VALUES(?,?,?)");
+  for (const scope of ["ALL_A","SSE_A","SZSE_A","BSE_TOTAL"]) q.run(day, scope, 2);
+  q.run(other, "ALL_A", 2); q.run(other, "SSE_A", 2);
+  const s = db.prepare("INSERT INTO stock_money_flow_daily VALUES(?,?,?,?,?,?,?,?,?)");
+  for (const [scope, syms, rate] of [[ "SSE_A",["sh600001","sh600002"],1],["SZSE_A",["sz000001","sz000002"],-1],["BSE_TOTAL",["bj830001","bj830002"],0]] as const) {
+    for (const sym of syms) s.run(day,sym,scope,"测试行业",rate,100,100,100,100);
+  }
+  // other day exists only for per-day fallback; no flow_day cache row.
+  s.run(other,"sh600001","SSE_A","测试行业",2,100,100,100,100);
+  s.run(other,"sh600002","SSE_A","测试行业",2,100,100,100,100);
+  const breadth = { SSE_A:{covered:2,up:1,down:1,flat:0,median:1,above3:0,below3:0},
+    SZSE_A:{covered:2,up:1,down:1,flat:0,median:-1,above3:0,below3:0},
+    BSE_TOTAL:{covered:2,up:0,down:0,flat:2,median:0,above3:0,below3:0} };
+  const payload = {schema:1,date:day,revision:0,breadth,industries:[{industry:"测试行业",stock_count:6,ew_day_pct:0,amount:600}],
+    combinedMedian:0,auditedScopes:["SSE_A","SZSE_A","BSE_TOTAL"],validScopes:["SSE_A","SZSE_A","BSE_TOTAL"],unknownCount:0,unknownAmount:0};
+  db.prepare("INSERT INTO vra_review_close VALUES(?,?,?)").run(day,"flow_day",JSON.stringify(payload));
+  db.close();
+  let d = new LegacyData(ctx,false);
+  const hit = flowArchive(d, day, day).get(day)!;
+  assert.equal(hit.breadth.get("SSE_A")!.covered, 2);
+  assert.equal(hit.breadth.get("BSE_TOTAL")!.flat, 2);
+  const f = fundamentals(d, day, day);
+  assert.equal(f.breadth(day, "SSE_A")!.up_count, 1, "ALL_A 不能使三所缓存校验失败");
+  d.close();
+  // Force recompute by deleting the cache row; stock rows are still present.
+  let db2 = new DatabaseSync(sqlite);
+  db2.prepare("DELETE FROM vra_review_close WHERE trade_date=? AND kind='flow_day'").run(day);
+  db2.close();
+  d = new LegacyData(ctx,false); const recomputed = flowArchive(d, day, day).get(day)!; d.close();
+  assert.deepEqual(recomputed.validScopes, hit.validScopes);
+  assert.equal(recomputed.breadth.get("SSE_A")!.covered, hit.breadth.get("SSE_A")!.covered);
+  assert.equal(recomputed.breadth.get("SSE_A")!.median_pct, hit.breadth.get("SSE_A")!.median_pct);
+  assert.equal(recomputed.industries.length, hit.industries.length);
+  // A malformed industry row invalidates the whole day rather than silently
+  // dropping one industry and returning a partial list as complete.
+  db2 = new DatabaseSync(sqlite);
+  const badIndustry = { ...payload, industries: [{ ...payload.industries[0], amount: null }] };
+  db2.prepare("INSERT INTO vra_review_close VALUES(?,?,?) ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload").run(day,"flow_day",JSON.stringify(badIndustry));
+  db2.close();
+  d = new LegacyData(ctx,false); const recovered = flowArchive(d, day, day).get(day)!; d.close();
+  assert.equal(recovered.industries.length, 1, "损坏行业行必须回退重算，不能静默截掉");
+  // Reinsert valid cache, then delete all stock rows: a cache hit must not scan them.
+  db2 = new DatabaseSync(sqlite);
+  db2.prepare("INSERT INTO vra_review_close VALUES(?,?,?) ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload").run(day,"flow_day",JSON.stringify(payload));
+  db2.prepare("DELETE FROM stock_money_flow_daily WHERE trade_date=?").run(day);
+  // The DELETE trigger bumps revision; reset it to the prepared cache's
+  // revision to test the cache-hit/no-scan path in isolation.
+  db2.prepare("DELETE FROM review_fact_revision WHERE trade_date=?").run(day);
+  db2.close();
+  d = new LegacyData(ctx,false); const cached = flowArchive(d, day, day).get(day)!;
+  const cachedFund = fundamentals(d, day, day);
+  d.close();
+  assert.equal(cached.breadth.get("SSE_A")!.covered, 2);
+  assert.equal(cached.industries[0]!.industry, "测试行业");
+  assert.equal(cachedFund.breadth(day, "SSE_A")!.up_count, 1, "fundamentals 也命中且不扫已删逐股");
+  // one day has cache, the other must be computed independently, not discard the window.
+  d = new LegacyData(ctx,false); const both = flowArchive(d, other, day); d.close();
+  console.log("BOTH_DEBUG", [...both.keys()], [...both.entries()].map(([k,v])=>[k,[...v.breadth.keys()]]));
+  assert.equal(both.get(day)!.breadth.get("SSE_A")!.covered, 2, "cached day survives");
+  assert.equal(both.get(other)!.breadth.get("SSE_A")!.covered, 2, "missing day falls back per-day");
 });

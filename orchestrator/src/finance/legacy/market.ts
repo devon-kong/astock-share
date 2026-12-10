@@ -1,5 +1,5 @@
 import { readMarketArchive } from "./archive.ts";
-import { LegacyData, cached, change, choice, num, obj, pct, sum, text, yuan, type Row } from "./db.ts";
+import { LegacyData, cached, change, chinaDay, choice, num, obj, pct, sum, text, yuan, type Row } from "./db.ts";
 
 export const MARKETS = ["ALL","SSE","SZSE","BSE"] as const;
 export type Market = typeof MARKETS[number];
@@ -28,11 +28,84 @@ export function fundamentals(d: LegacyData, from: string, to: string) {
   const by = new Map(rows.map(r => [`${key(r.trade_date,r.scope_id)}/${r.metric}`,yuan(r.value)]));
   const breadth = new Map(d.all(`SELECT * FROM market_breadth_daily WHERE trade_date BETWEEN ? AND ?
     AND scope_id IN ('SSE_A','SZSE_A','BSE_TOTAL')`,[from,to],"行情宽度").map(r => [key(r.trade_date,r.scope_id),r]));
+  // Official breadth stops at 2026-12-07 in the current archive. Fill only
+  // (trade_date, scope) pairs that have a same-day flow-quality audit, using
+  // the archived per-stock returns. Never extrapolate from a neighbouring day.
+  const hasQuality = d.all(`SELECT 1 FROM sqlite_schema WHERE name='sina_flow_quality' AND type='table'`,[], "逐股资金质量").length>0;
+  const hasStockFlow = d.all(`SELECT 1 FROM sqlite_schema WHERE name='stock_money_flow_daily' AND type='table'`,[], "逐股资金").length>0;
+  const flowBreadth = new Map<string, {up:number;down:number;flat:number;covered:number}>();
+  if (hasQuality && hasStockFlow) {
+    const quality = new Map(d.all(`SELECT trade_date,scope_id,traded_count FROM sina_flow_quality WHERE trade_date BETWEEN ? AND ?`,
+      [from,to],"逐股资金质量").map(r => [key(r.trade_date,r.scope_id), num(r.traded_count)]));
+    const missing = new Set<string>();
+    for (const k of quality.keys()) {
+      const row = breadth.get(k);
+      if (!row || num(row.up_count) === null || num(row.comparable_count) === null) missing.add(k.slice(0,10));
+    }
+    let dates = [...missing].sort();
+    // flow_day is a narrow, trigger-revisioned fact written by close handling.
+    // It carries the same audited breadth counts; validate every field and
+    // fall back to the per-row query rather than turning a malformed cache
+    // into zeros.
+    const hasReview = d.all(`SELECT 1 FROM sqlite_schema WHERE name='vra_review_close' AND type='table'`).length > 0;
+    const hasRevision = d.all(`SELECT 1 FROM sqlite_schema WHERE name='review_fact_revision' AND type='table'`).length > 0;
+    if (hasReview && hasRevision && dates.length) {
+      const rev = new Map(d.all(`SELECT trade_date,version FROM review_fact_revision WHERE trade_date IN (${dates.map(()=>"?").join(",")})`, dates, "宽度修订号").map(r => [String(r.trade_date), num(r.version)]));
+      const cached = new Map(d.all(`SELECT trade_date,payload FROM vra_review_close WHERE kind='flow_day' AND trade_date IN (${dates.map(()=>"?").join(",")})`, dates, "窄日宽度").map(r => [String(r.trade_date), String(r.payload)]));
+      const left = new Set(dates);
+      for (const day of dates) {
+        const raw = cached.get(day);
+        if (!raw) continue;
+        try {
+          const p = obj(JSON.parse(raw)) as Record<string, unknown>;
+          if (num(p.schema) !== 1 || p.date !== day || num(p.revision) !== (rev.get(day) ?? 0)) continue;
+          const b = obj(p.breadth);
+          const dayScopes = [...quality.keys()].filter(k => k.slice(0,10) === day)
+            .map(k => k.slice(11)).filter(scope => (ARCHIVE_SCOPES as readonly string[]).includes(scope));
+          if (!dayScopes.length || dayScopes.some(scope => !(scope in b))) throw new Error("missing breadth scope");
+          for (const [scope, value] of Object.entries(b)) {
+            const x = obj(value);
+            const up=num(x.up), down=num(x.down), flat=num(x.flat), covered=num(x.covered);
+            if (up===null || down===null || flat===null || covered===null) throw new Error("bad breadth");
+            flowBreadth.set(key(day,scope),{up,down,flat,covered});
+          }
+          left.delete(day);
+        } catch { /* fall back for this day */ }
+      }
+      dates = [...left].sort();
+    }
+    if (dates.length) {
+      const placeholders = dates.map(() => "?").join(",");
+      for (const r of d.all(`SELECT s.trade_date,s.scope_id,count(s.return_pct) covered,
+          sum(CASE WHEN s.return_pct>0 THEN 1 ELSE 0 END) up,
+          sum(CASE WHEN s.return_pct<0 THEN 1 ELSE 0 END) down,
+          sum(CASE WHEN s.return_pct=0 THEN 1 ELSE 0 END) flat
+        FROM stock_money_flow_daily s
+        WHERE s.trade_date IN (${placeholders}) AND s.scope_id IN ('SSE_A','SZSE_A','BSE_TOTAL')
+        GROUP BY s.trade_date,s.scope_id`, dates, "逐股宽度补充")) {
+        const q = quality.get(key(r.trade_date,r.scope_id));
+        const up=num(r.up), down=num(r.down), flat=num(r.flat), covered=num(r.covered);
+        if (q !== null && q !== undefined && q > 0 && covered !== null && covered <= q && covered * 1000 >= q * 995)
+          flowBreadth.set(key(r.trade_date,r.scope_id),{up:up!,down:down!,flat:flat!,covered});
+      }
+    }
+  }
+  const today = chinaDay();
+  const breadthOf = (day: string, scope: string) => {
+    const row = breadth.get(key(day,scope));
+    const fb = day < today ? flowBreadth.get(key(day,scope)) : undefined;
+    if (!fb) return row;
+    if (row && num(row.up_count) !== null && num(row.comparable_count) !== null) return row;
+    const comparable = fb.up + fb.down + fb.flat;
+    return { ...(row ?? { trade_date: day, scope_id: scope }), up_count: fb.up, down_count: fb.down,
+      flat_count: fb.flat, comparable_count: comparable, up_ratio: comparable ? fb.up / comparable : null,
+      listed_count: num(row?.listed_count) };
+  };
   return {
     measure: (day: string, scopes: string[], metric: "turnover"|"total_cap"|"float_cap") => sum(scopes.map(s => by.get(`${key(day,s)}/${metric}`) ?? null)),
-    breadth: (day: string, scope: string) => breadth.get(key(day,scope)),
+    breadth: breadthOf,
     upRatio: (day: string, market: Market) => {
-      const rows = marketScopes(day,market).map(s => breadth.get(key(day,s)));
+      const rows = marketScopes(day,market).map(s => breadthOf(day,s));
       return pct(sum(rows.map(r=>num(r?.up_count))),sum(rows.map(r=>num(r?.comparable_count))));
     },
   };
@@ -92,6 +165,167 @@ export function closeSupplements(d: LegacyData, from: string, to: string, kind: 
     [kind,from,to], "收盘补充归档").flatMap(row => {
     try { return [{ date: String(row.trade_date), payload: obj(JSON.parse(String(row.payload))) }]; }
     catch { d.gap("收盘补充归档格式异常"); return []; }
+  });
+}
+
+/**
+ * Per-stock rows rolled up for days where the official breadth view / PIT
+ * structure window has no rows. Amounts and net flows come from Sina's dated
+ * money-flow table; `return_pct` is the independent Eastmoney
+ * `RPT_VALUEANALYSIS_DET.CHANGE_RATE` written by the same-day audit, not a
+ * Sina quote. A date/scope pair is usable only when its quality row and its
+ * archived non-null return count agree (within the same 0.5% first-listing
+ * tolerance the audit uses); one audited scope never unlocks another scope or
+ * another date.
+ */
+export interface FlowBreadthRow {
+  date: string; scope: string; covered: number; up: number; down: number; flat: number;
+  median_pct: number; above3: number; below3: number;
+}
+export interface FlowIndustryRow { industry: string; stock_count: number; ew_day_pct: number | null; amount: number | null }
+export interface FlowArchiveDay {
+  date: string;
+  breadth: Map<string, FlowBreadthRow>;
+  industries: FlowIndustryRow[];
+  combinedMedian: number | null;
+  /** Same-day quality rows exist (not yet necessarily complete). */
+  auditedScopes: string[];
+  /** Quality row is complete enough to use the archived Eastmoney returns. */
+  validScopes: string[];
+  unknownCount: number;
+  unknownAmount: number | null;
+}
+const ARCHIVE_SCOPES = ["SSE_A","SZSE_A","BSE_TOTAL"] as const;
+const UNKNOWN_INDUSTRIES = new Set(["", "未分类", "未知", "其它", "其他"]);
+const flowUnknown = (v: unknown) => { const t = text(v)?.trim() ?? ""; return UNKNOWN_INDUSTRIES.has(t) ? "" : t; };
+export function flowArchive(d: LegacyData, from: string, to: string): Map<string, FlowArchiveDay> {
+  return cached(`flowArchive:${d.paths.root}:${from}:${to}:${d.cacheKey()}`, () => {
+    const hasQuality = d.all(`SELECT 1 FROM sqlite_schema WHERE name='sina_flow_quality' AND type='table'`).length > 0;
+    const hasStockFlow = d.all(`SELECT 1 FROM sqlite_schema WHERE name='stock_money_flow_daily' AND type='table'`).length > 0;
+    if (!hasQuality || !hasStockFlow) return new Map();
+    const quality = new Map(d.all(`SELECT trade_date,scope_id,traded_count FROM sina_flow_quality WHERE trade_date BETWEEN ? AND ?`,
+      [from,to],"逐股资金质量审计").map(r => [key(r.trade_date,r.scope_id), num(r.traded_count)]));
+    if (!quality.size) return new Map();
+    const auditedDays = [...new Set([...quality.keys()].map(k => k.slice(0,10)))].sort();
+    // Narrow per-day facts written by the close entry avoid the 6-day JS scan.
+    // They are usable only while the stock rows' snapshot signatures match.
+    const hasReview = d.all(`SELECT 1 FROM sqlite_schema WHERE name='vra_review_close' AND type='table'`).length > 0;
+    const hasRevision = d.all(`SELECT 1 FROM sqlite_schema WHERE name='review_fact_revision' AND type='table'`).length > 0;
+    const cachedByDay = new Map<string, FlowArchiveDay>();
+    if (hasReview && hasRevision) {
+      const expected = new Set(auditedDays);
+      const revRows = hasReview ? d.all(`SELECT trade_date,version FROM review_fact_revision WHERE trade_date IN (${auditedDays.map(()=>"?").join(",")})`,
+        auditedDays, "日事实修订号") : [];
+      const revision = new Map(revRows.map(r => [String(r.trade_date), num(r.version)]));
+      const cachedRows = d.all(`SELECT trade_date,payload FROM vra_review_close WHERE kind='flow_day' AND trade_date BETWEEN ? AND ?`,
+        [from,to],"日事实缓存");
+      for (const row of cachedRows) {
+        const date = String(row.trade_date);
+        if (!expected.has(date)) continue;
+        try {
+          const p = obj(JSON.parse(String(row.payload))) as Record<string, unknown>;
+          const rev = revision.get(date) ?? 0;
+          if (num(p.schema) !== 1 || p.date !== date || num(p.revision) !== rev) continue;
+          const breadth = new Map<string, FlowBreadthRow>();
+          const dayScopes = [...quality.keys()].filter(k => k.slice(0,10) === date)
+            .map(k => k.slice(11)).filter(scope => (ARCHIVE_SCOPES as readonly string[]).includes(scope));
+          const rawBreadth = obj(p.breadth);
+          if (!dayScopes.length || dayScopes.some(scope => !(scope in rawBreadth))) throw new Error("missing breadth scope");
+          for (const [scope,v] of Object.entries(rawBreadth)) {
+            const x = obj(v);
+            const vals = ["covered","up","down","flat","median","above3","below3"].map(k=>num(x[k]));
+            if (vals.some(v=>v===null)) throw new Error("bad breadth cache");
+            breadth.set(scope,{date,scope,covered:vals[0]!,up:vals[1]!,down:vals[2]!,flat:vals[3]!,
+              median_pct:vals[4]!,above3:vals[5]!,below3:vals[6]!});
+          }
+          if (!Array.isArray(p.industries)) throw new Error("bad industries cache");
+          const industries: {industry:string;stock_count:number;ew_day_pct:number;amount:number}[] = [];
+          for (const v of p.industries) {
+            const x = obj(v); const industry = text(x.industry);
+            const count=num(x.stock_count), amount=num(x.amount), ew=num(x.ew_day_pct);
+            // A malformed industry row invalidates the whole day; do not
+            // silently drop it and report a partial industry list as complete.
+            if (!industry || count===null || amount===null || ew===null) throw new Error("bad industry row cache");
+            industries.push({industry,stock_count:count,ew_day_pct:ew,amount});
+          }
+          const unknownCount = num(p.unknownCount);
+          if (unknownCount === null) throw new Error("bad unknown cache");
+          cachedByDay.set(date,{date,breadth,industries,combinedMedian:num(p.combinedMedian),
+            auditedScopes:Array.isArray(p.auditedScopes)?p.auditedScopes.map(String):[],
+            validScopes:Array.isArray(p.validScopes)?p.validScopes.map(String):[],
+            unknownCount,unknownAmount:num(p.unknownAmount)});
+        } catch { /* one bad cache row falls back per day */ }
+      }
+    }
+    const fallbackDays = auditedDays.filter(dt => !cachedByDay.has(dt));
+    if (!fallbackDays.length) return cachedByDay;
+    const rows = d.all(`SELECT trade_date,scope_id,industry,return_pct,
+        super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor
+      FROM stock_money_flow_daily WHERE trade_date IN (${fallbackDays.map(() => "?").join(",")}) AND scope_id IN ('SSE_A','SZSE_A','BSE_TOTAL')
+      ORDER BY trade_date,scope_id,symbol`,fallbackDays,"逐股资金归档");
+    const returns = new Map<string, number[]>();
+    const industries = new Map<string, Map<string, { values: number[]; count: number; amount: number | null }>>();
+    const unknown = new Map<string, { count: number; amount: number | null }>();
+    const combined = new Map<string, number[]>();
+    for (const r of rows) {
+      const date = String(r.trade_date), scope = String(r.scope_id);
+      const rate = num(r.return_pct);
+      if (rate !== null) {
+        const bucket = returns.get(key(date,scope)) ?? [];
+        bucket.push(rate); returns.set(key(date,scope),bucket);
+        if (scope === "SSE_A" || scope === "SZSE_A") {
+          const all = combined.get(date) ?? [];
+          all.push(rate); combined.set(date,all);
+        }
+      }
+      const industry = flowUnknown(r.industry);
+      const parts = [num(r.super_amount_minor),num(r.large_amount_minor),num(r.small_amount_minor),num(r.retail_amount_minor)];
+      const rowAmount = parts.every(v => v !== null) ? parts.reduce<number>((s,v)=>s+v!,0) : null;
+      if (scope !== "SSE_A" && scope !== "SZSE_A") continue;
+      if (!industry) {
+        const u = unknown.get(date) ?? { count: 0, amount: 0 };
+        u.count++;
+        u.amount = u.amount === null || rowAmount === null ? null : u.amount + rowAmount;
+        unknown.set(date,u);
+        continue;
+      }
+      const group = industries.get(date) ?? new Map<string, { values: number[]; count: number; amount: number | null }>();
+      const item = group.get(industry) ?? { values: [], count: 0, amount: 0 };
+      item.count++;
+      if (rate !== null) item.values.push(rate);
+      item.amount = item.amount === null || rowAmount === null ? null : item.amount + rowAmount;
+      group.set(industry,item); industries.set(date,group);
+    }
+    const median = (values: number[]) => {
+      const s = [...values].sort((a,b)=>a-b), m = Math.floor(s.length/2);
+      return s.length ? (s.length % 2 ? s[m]! : (s[m-1]!+s[m]!)/2) : null;
+    };
+    const out = new Map<string, FlowArchiveDay>(cachedByDay);
+    const dates = new Set([...returns.keys(),...industries.keys(),...unknown.keys()].map(k => k.slice(0,10)));
+    for (const date of [...dates].sort()) {
+      const breadth = new Map<string, FlowBreadthRow>();
+      const auditedScopes: string[] = [], validScopes: string[] = [];
+      for (const scope of ARCHIVE_SCOPES) {
+        const q = quality.get(key(date,scope));
+        if (q !== null && q !== undefined) auditedScopes.push(scope);
+        const values = returns.get(key(date,scope)) ?? [];
+        if (q !== null && q !== undefined && q > 0 && values.length <= q && values.length * 1000 >= q * 995) validScopes.push(scope);
+        if (!validScopes.includes(scope) || !values.length) continue;
+        const m = median(values);
+        if (m === null) continue;
+        breadth.set(scope,{ date,scope,covered:values.length,
+          up:values.filter(v=>v>0).length,down:values.filter(v=>v<0).length,flat:values.filter(v=>v===0).length,
+          median_pct:m,above3:values.filter(v=>v>3).length,below3:values.filter(v=>v<-3).length });
+      }
+      const items: FlowIndustryRow[] = [...(industries.get(date) ?? new Map<string,{values:number[];count:number;amount:number|null}>()).entries()].map(([industry,v]) =>
+        ({ industry,stock_count:v.count,ew_day_pct:v.values.length ? v.values.reduce((s:number,x:number)=>s+x,0)/v.values.length : null,
+          amount:v.amount===null?null:v.amount/100 }));
+      const u = unknown.get(date) ?? { count:0, amount:0 };
+      const bothValid = validScopes.includes("SSE_A") && validScopes.includes("SZSE_A");
+      out.set(date,{ date,breadth,industries:items,combinedMedian:bothValid ? median(combined.get(date) ?? []) : null,
+        auditedScopes,validScopes,unknownCount:u.count,unknownAmount:u.amount===null?null:u.amount/100 });
+    }
+    return out;
   });
 }
 

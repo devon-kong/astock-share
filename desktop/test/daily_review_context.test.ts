@@ -157,3 +157,59 @@ test("加载中或刷新当帧不能发起复盘；全部结束后可分析带�
   assert.equal(tr({ bizDay: null, tiersFor: null, ovDone: false }), false);
   assert.match(text, /disabled=\{reviewLoading \|\| !dataReady\}/);
 });
+
+test("历史复盘摘要带上恢复的指数/资金事实与未归档缺口，不把缺口说成 0", () => {
+  const text = fs.readFileSync(new URL("../src/verticals/finance/pages/DailyReview.tsx", import.meta.url), "utf8");
+  const source = ts.createSourceFile("DailyReview.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const expressions = new Map<string, ts.Expression>();
+  function visit(n: ts.Node): void {
+    if (ts.isVariableDeclaration(n) && n.initializer) expressions.set(n.name.getText(source), n.initializer);
+    ts.forEachChild(n, visit);
+  }
+  visit(source);
+  const compiled = ts.transpileModule(`(${expressions.get("dataSummary")!.getText(source)})`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const legacy = {
+    meta: { available: true, resolved_date: "2026-12-09", db_latest_day: "2026-12-10", requested_date: "2026-12-09",
+      is_historical: true, sync_last_ok_at: null, gaps: ["涨跌家数来自新浪逐股归档"] },
+    market: "ALL", calendar_nav: { min_date: null, max_date: null, prev_date: null, next_date: null },
+    kpi: { turnover: 1433090815198, turnover_chg: -137266776181, turnover_ma20_ratio: 0.86, median_pct: -1.3758,
+      above3_pct: 4.84, below3_pct: 13.4, style_spread_1d_pp: 0.509, style_spread_5d_pp: 0.67,
+      large_net: -8373604877, large_net_ratio_pct: -0.58, total_net: -29508734376, total_cap: null, float_cap: null,
+      turnover_rate_pct: null, turnover_ma20: null, large_net_ratio_pct: -0.58, total_net_ratio_pct: null },
+    indices: [], market_compare: [], stock_dist: { rows: [], note: null }, style_compare: { rows: [], note: null },
+    trend_indices: { rows: [{ code: "399317", name: "国证A指", close: 5837.57, change_pct: -0.65, r5: -2.15,
+      r20: -4.61, r60: -15.45, r250: -11.23, ytd: -14.77, off_high_pct: -24.8, ma20: 5798.96, ma60: null, ma250: null,
+      above_ma20: true, above_ma60: null, above_ma250: null }], note: "覆盖 5/5 个指数" },
+    history_flows: { available: true, source: "stock_archive", amount_source: "sina_moneyflow", return_source: "eastmoney_change_rate",
+      stocks: 5580, industries: 84, unclassified: 0, unclassified_amount: null, amount: 1425214764170, classified_amount: 1425214764170, turnover: 1433090815198, amount_coverage_pct: 99.45, classified_coverage_pct: 99.45, valid_scopes: ["SSE_A","SZSE_A","BSE_TOTAL"],
+      bucket_covered: 5580, bucket_unknown: 0, bucket_scope: "ALL", bucket_sample: 5580, bucket_exclusive: false,
+      limit_pool_scope: "ALL_A", limit_pool_available: true,
+      net_inflow: [{ industry: "软件", stock_count: 361, total_net: 2491289716, large_net: 3486082647, amount: 1, ew_day_pct: -0.68 }],
+      net_outflow: [{ industry: "计算机", stock_count: 666, total_net: -7004378969, large_net: -3243427989, amount: 1, ew_day_pct: -1.15 }],
+      turnover_top: [{ symbol: "sz300308", name: "中际旭创", amount: 12399631510, return_pct: -2.99, industry: "计算机" }],
+      note: "历史资金 note" },
+    shortline_history: { available: true, date: "2026-12-09", limit_up: 53, limit_down: 7, broken: 21,
+      broken_rate: 0.284, highest_board: 5, boards: [{board:1,count:38},{board:2,count:10},{board:3,count:3},{board:4,count:1},{board:5,count:1}],
+      promotion_base: 95, promotion_promoted: 10, promotion_rate: 0.105, money_effect_sample: 108,
+      money_effect_avg_ret: 0.869444, money_effect_median_ret: -0.565, deep_loss5: 12, dragon_rows: 69, dragon_stocks: 59,
+      fetched_at: "2026-12-09T21:51:38+08:00", note: "压缩事实" },
+    industry_perf: { day_top: [], day_bottom: [], cum5_top: [], cum5_bottom: [], top_turnover_industry: null, note: "测试" },
+    connect: { rows: [], note: null }, events: { calendar_day_count: 0, calendar_top3: [], slots: [] },
+  };
+  const summary = vm.runInNewContext(compiled, {
+    dataReady: true, isHistorical: true, pageMeta: null, pageErr: null, ctx: undefined, globalIdx: [], globalErr: null,
+    globalDone: true, reviewLines: () => [], R: {}, bizDay: null, tiers: null, tiersErr: "", tiersSummary: () => [],
+    legacy,
+  }) as string;
+  assert.match(summary, /【历史指数中长期位置·归档】国证A指/);
+  assert.match(summary, /【历史行业资金·金额新浪\/涨跌幅东财】/);
+  assert.match(summary, /【历史成交额居前·金额新浪\/涨跌幅东财】中际旭创/);
+  assert.match(summary, /涨停 53/);
+  assert.match(summary, /平均 0\.87%/);
+  assert.match(summary, /中位 -0\.56%/);
+  assert.match(summary, /21档\+独立池/);
+  assert.match(summary, /不宣称互斥/);
+  assert.match(summary, /【缺口】历史逐日池只有/);
+});

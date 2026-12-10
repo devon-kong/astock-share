@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { textOf, withRenderer } from "./helpers/render.ts";
+
+const legacy = {
+  meta: { available: true, db_latest_day: "2026-12-10", requested_date: "2026-12-09", resolved_date: "2026-12-09",
+    is_historical: true, sync_last_ok_at: null, gaps: [] },
+  market: "ALL",
+  calendar_nav: { min_date: "2014-12-01", max_date: "2026-12-10", prev_date: "2026-12-08", next_date: "2026-12-10" },
+  kpi: { turnover: null, turnover_chg: null, turnover_chg_pct: null, turnover_ma20: null, turnover_ma20_ratio: null,
+    total_cap: null, float_cap: null, turnover_rate_pct: null, large_net: null, large_net_ratio_pct: null,
+    total_net: null, total_net_ratio_pct: null, median_pct: null, above3_pct: null, below3_pct: null,
+    style_spread_1d_pp: null, style_spread_5d_pp: null },
+  indices: [], market_compare: [{ market: "SSE", label: "沪市A股", up_ratio_pct: null, rep_index_code: "000001.SH",
+    rep_index_name: "上证综指", rep_index_pct: -0.12, turnover: 686449000000, turnover_chg: -57270000000,
+    turnover_chg_pct: -7.7, turnover_share_pct: 47.9, listed_count: 2319, comparable_count: null,
+    up_count: null, down_count: null, flat_count: null }],
+  stock_dist: { source: "stock_archive", counts_source: null, return_source: "eastmoney_change_rate", amount_source: "sina_moneyflow", rows: [], note: "中位数来自东财同日估值表 CHANGE_RATE。" },
+  style_compare: { rows: [{ key: "HS300", label: "沪深300", day_pct: null, cum_5d_pct: null },
+    { key: "CSI1000", label: "中证1000", day_pct: null, cum_5d_pct: null },
+    { key: "SPREAD", label: "300 减 1000（百分点）", day_pct: null, cum_5d_pct: null }], note: "部分风格指数缺少所需的当日或前五日收盘。" },
+  trend_indices: { rows: [{ code: "399317", name: "国证A指", close: 5837.57, change_pct: -0.65, r5: -2.15,
+    r20: -4.61, r60: -15.45, r250: -11.23, ytd: -14.77, off_high_pct: -24.8, ma20: 5798.96, ma60: 5900,
+    ma250: 6200, above_ma20: true, above_ma60: false, above_ma250: false }],
+    note: "历史指数中长期位置来自 SQLite 指数日线归档。" },
+  history_flows: { available: true, source: "stock_archive", amount_source: "sina_moneyflow", return_source: "eastmoney_change_rate",
+    stocks: 5580, industries: 84, unclassified: 2, unclassified_amount: 1300000000,
+    amount: 1425214764170, classified_amount: 1423900000000, turnover: 1433090815198, amount_coverage_pct: 99.45, classified_coverage_pct: 99.36,
+    valid_scopes: ["SSE_A","SZSE_A","BSE_TOTAL"],
+    net_inflow: [{ industry: "软件", stock_count: 361, total_net: 2491289716, large_net: 3486082647, amount: 1, ew_day_pct: -0.68 }],
+    net_outflow: [{ industry: "计算机", stock_count: 666, total_net: -7004378969, large_net: -3243427989, amount: 1, ew_day_pct: -1.15 }],
+    turnover_top: [{ symbol: "sz300308", name: "中际旭创", amount: 12399631510, return_pct: -2.99, industry: "计算机" }, { symbol: "sh688845", name: "未知样本", amount: 1000000000, return_pct: -2.1, industry: null }],
+    buckets: [
+      { key: 11, label: "涨停", count: 0 }, { key: 10, label: "涨>9%", count: 59 }, { key: 9, label: "涨8~9%", count: 10 },
+      { key: 8, label: "涨7~8%", count: 11 }, { key: 7, label: "涨6~7%", count: 12 }, { key: 6, label: "涨5~6%", count: 13 },
+      { key: 5, label: "涨4~5%", count: 14 }, { key: 4, label: "涨3~4%", count: 15 }, { key: 3, label: "涨2~3%", count: 16 },
+      { key: 2, label: "涨1~2%", count: 17 }, { key: 1, label: "涨0~1%", count: 18 }, { key: 0, label: "平", count: 106 },
+      { key: -1, label: "跌0~1%", count: 20 }, { key: -2, label: "跌1~2%", count: 21 }, { key: -3, label: "跌2~3%", count: 22 },
+      { key: -4, label: "跌3~4%", count: 23 }, { key: -5, label: "跌4~5%", count: 24 }, { key: -6, label: "跌5~6%", count: 25 },
+      { key: -7, label: "跌6~7%", count: 26 }, { key: -8, label: "跌7~8%", count: 27 }, { key: -9, label: "跌8~9%", count: 28 },
+      { key: -10, label: "跌>9%", count: 29 }, { key: -11, label: "跌停", count: 0 }],
+    bucket_covered: 5580, bucket_unknown: 0, limit_pool_available: false,
+    note: "逐股金额/净额来源新浪资金表；涨跌幅来源东财同日估值表 CHANGE_RATE（独立日行情）。" },
+  industry_perf: { day_top: [], day_bottom: [], cum5_top: [], cum5_bottom: [], top_turnover_industry: null, note: "测试" },
+  connect: { rows: [], note: null },
+  events: { calendar_day_count: 0, calendar_top3: [], slots: [] },
+};
+
+test("历史宽度缺口标明数据源，部分覆盖不拿当日归档冒充东财分所家数", async () => {
+  await withRenderer(async (r) => {
+    const { MarketStructureSection } = await r.load("/src/verticals/finance/components/legacy/DailyReviewLegacyBlocks.tsx");
+    const html = r.html(MarketStructureSection, {
+      legacy,
+      liveDay: "2026-12-10",
+      liveBreadth: { date: "2026-12-10", up: 4558, down: 722, flat: 106,
+        exchanges: [{ market: "SH", up: null, down: null, flat: null, amount: 803781370000 }] },
+      liveStyle: { day: "2026-12-10", hs300: { day: 0.53, cum5: -1.06 }, csi1000: { day: 1.18, cum5: -2.02 },
+        d1: -0.65, d5: 0.96 },
+    } as never);
+    const text = textOf(html);
+    assert.match(text, /东财分所涨跌家数未取到（部分覆盖）/);
+    assert.match(text, /分所涨跌家数留空/);
+    assert.match(text, /4558\/722/);
+    assert.match(text, /\+0\.53%/);
+    assert.match(text, /300 减 1000（百分点） -0\.65 pp \+0\.96 pp/);
+  });
+});
+
+test("历史指数中长期位置与逐股资金榜单渲染可复算数值", async () => {
+  await withRenderer(async (r) => {
+    const { HistoricalIndexTrendSection, HistoricalFlowSection } = await r.load("/src/verticals/finance/components/legacy/DailyReviewLegacyBlocks.tsx");
+    const indexText = textOf(r.html(HistoricalIndexTrendSection, { legacy } as never));
+    assert.match(indexText, /历史指数中长期位置/);
+    assert.match(indexText, /5,837\.57/);
+    assert.match(indexText, /上 \/ 下 \/ 下/);
+    assert.match(indexText, /历史指数中长期位置来自 SQLite 指数日线归档/);
+    const flowText = textOf(r.html(HistoricalFlowSection, { legacy } as never));
+    assert.match(flowText, /历史行业资金/);
+    assert.match(flowText, /净流入居前/);
+    assert.match(flowText, /\+24\.9 亿/);
+    assert.match(flowText, /中际旭创/);
+    assert.match(flowText, /124\.0 亿/);
+    assert.match(flowText, /未归档的龙虎榜/);
+    assert.match(flowText, /未分类/);
+  });
+});

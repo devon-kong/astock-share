@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ArrowUpRight, CalendarClock, Layers, Link2 } from "lucide-react";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { LegacyInfoTip } from "./LegacyInfoTip";
-import type { DailyReviewLegacyResponse, IndustryPerfItem, LegacyIndexSnapshot } from "@/lib/legacyTypes";
+import type { DailyReviewLegacyResponse, IndustryPerfItem, LegacyIndexSnapshot, LegacyIndexTrendRow } from "@/lib/legacyTypes";
 import { cn } from "@/lib/utils";
 
 const pctColor = (p: number | null | undefined) =>
@@ -107,8 +107,28 @@ function IndustryTable({ title, rows }: { title: string; rows: IndustryPerfItem[
   );
 }
 
+type LiveBreadthProp = {
+  date: string | null;
+  up: number | null;
+  down: number | null;
+  flat: number | null;
+  exchanges: { market: "SH" | "SZ" | "BJ"; up: number | null; down: number | null; flat: number | null; amount: number | null }[];
+} | null;
+type LiveStyleProp = {
+  day: string | null;
+  hs300: { day: number | null; cum5: number | null };
+  csi1000: { day: number | null; cum5: number | null };
+  d1: number | null;
+  d5: number | null;
+} | null;
+
 /** 区块 3：市场结构与行业表现（分市场对照、个股分布、大小盘风格、行业等权表现） */
-export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyResponse | null }) {
+export function MarketStructureSection({ legacy, liveBreadth, liveStyle, liveDay }: {
+  legacy: DailyReviewLegacyResponse | null;
+  liveBreadth?: LiveBreadthProp;
+  liveStyle?: LiveStyleProp;
+  liveDay?: string | null;
+}) {
   const [indTab, setIndTab] = useState<"day" | "cum5">("day");
 
   if (!legacy || !legacy.meta.available) {
@@ -124,6 +144,14 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
   const topInd = indTab === "day" ? legacy.industry_perf.day_top : legacy.industry_perf.cum5_top;
   const botInd = indTab === "day" ? legacy.industry_perf.day_bottom : legacy.industry_perf.cum5_bottom;
   const topTurn = legacy.industry_perf.top_turnover_industry;
+  const live = liveBreadth && liveDay && liveBreadth.date === liveDay ? liveBreadth : null;
+  const liveStyleUsed = liveStyle && liveDay && liveStyle.day === liveDay ? liveStyle : null;
+  const styleRows = legacy.style_compare.rows.map((r) => {
+    if (!liveStyleUsed) return r;
+    if (r.key === "HS300") return { ...r, day_pct: liveStyleUsed.hs300.day, cum_5d_pct: liveStyleUsed.hs300.cum5 };
+    if (r.key === "CSI1000") return { ...r, day_pct: liveStyleUsed.csi1000.day, cum_5d_pct: liveStyleUsed.csi1000.cum5 };
+    return { ...r, day_pct: liveStyleUsed.d1, cum_5d_pct: liveStyleUsed.d5 };
+  });
 
   return (
     <div className="space-y-4">
@@ -147,7 +175,7 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
               <thead>
                 <tr className="border-b border-border/50 text-left text-[11px] text-muted-foreground">
                   <th className="px-2 py-1.5 font-medium">市场</th>
-                  <th className="px-2 py-1.5 font-medium">上涨占比温度条</th>
+                  <th className="px-2 py-1.5 font-medium">上涨占比温度条（含平盘）</th>
                   <th className="px-2 py-1.5 font-medium">代表指数</th>
                   <th className="px-2 py-1.5 text-right font-medium">成交额</th>
                   <th className="px-2 py-1.5 text-right font-medium">较前日</th>
@@ -158,7 +186,15 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
               </thead>
               <tbody>
                 {legacy.market_compare.map((m) => {
-                  const ratio = m.up_ratio_pct == null ? null : Math.max(0, Math.min(100, m.up_ratio_pct));
+                  const ex = liveBreadth && liveDay && liveBreadth.date === liveDay
+                    ? liveBreadth.exchanges.find(e => e.market === (m.market === "SSE" ? "SH" : m.market === "SZSE" ? "SZ" : "BJ"))
+                    : undefined;
+                  const hasLive = ex != null && ex.up != null && ex.down != null && ex.flat != null;
+                  const up = hasLive ? ex.up : m.up_count;
+                  const down = hasLive ? ex.down : m.down_count;
+                  const flat = hasLive ? ex.flat : m.flat_count;
+                  const comparable = hasLive ? (up! + down! + flat!) : m.comparable_count;
+                  const ratio = up != null && comparable ? Math.max(0, Math.min(100, (up / comparable) * 100)) : m.up_ratio_pct;
                   return (
                     <tr key={m.market} className="border-b border-border/30 last:border-0">
                       <td className="whitespace-nowrap px-2 py-2 font-medium">{m.label}</td>
@@ -166,7 +202,7 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
                         <div className="flex items-center gap-2">
                           <div className="h-2 flex-1 overflow-hidden rounded-full bg-success/25">
                             {ratio != null && (
-                              <div className="h-full rounded-full bg-danger/80" style={{ width: `${ratio}%` }} />
+                              <div className="h-full rounded-full bg-danger/80" style={{ width: `${Math.max(0, Math.min(100, ratio))}%` }} />
                             )}
                           </div>
                           <span className="w-11 text-right font-mono tabular-nums">
@@ -178,7 +214,7 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
                         <span>{m.rep_index_name}</span>{" "}
                         <span className={cn("font-mono", pctColor(m.rep_index_pct))}>{pctText(m.rep_index_pct)}</span>
                       </td>
-                      <td className="whitespace-nowrap px-2 py-2 text-right font-mono">{fmtYi(m.turnover)}</td>
+                      <td className="whitespace-nowrap px-2 py-2 text-right font-mono">{fmtYi(ex?.amount ?? m.turnover)}</td>
                       <td className={cn("whitespace-nowrap px-2 py-2 text-right font-mono", pctColor(m.turnover_chg))}>
                         {signedYi(m.turnover_chg)}
                         {m.turnover_chg_pct != null && (
@@ -189,12 +225,12 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
                         {m.turnover_share_pct == null ? "—" : `${m.turnover_share_pct.toFixed(1)}%`}
                       </td>
                       <td className="whitespace-nowrap px-2 py-2 text-right font-mono text-muted-foreground">
-                        {m.listed_count ?? "—"} / {m.comparable_count ?? "—"}
+                        {m.listed_count ?? "—"} / {comparable ?? "—"}
                       </td>
                       <td className="whitespace-nowrap px-2 py-2 text-right font-mono">
-                        <span className="text-danger">{m.up_count ?? "—"}</span> /{" "}
-                        <span className="text-success">{m.down_count ?? "—"}</span> /{" "}
-                        <span className="text-muted-foreground">{m.flat_count ?? "—"}</span>
+                        <span className="text-danger">{up ?? "—"}</span> /{" "}
+                        <span className="text-success">{down ?? "—"}</span> /{" "}
+                        <span className="text-muted-foreground">{flat ?? "—"}</span>
                       </td>
                     </tr>
                   );
@@ -202,6 +238,13 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
               </tbody>
             </table>
           </div>
+        )}
+        {live && (
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            {live.exchanges.some(e => e.up != null)
+              ? "涨跌家数与成交额取东财当日涨跌分布块；中位数、行业与风格仍按历史归档展示。"
+              : `东财分所涨跌家数未取到（部分覆盖）；分所涨跌家数留空，不用当日归档替代。上方东财合计 ${live.up ?? "—"}/${live.down ?? "—"}（平 ${live.flat ?? "—"}）。`}
+          </p>
         )}
       </GlassCard>
 
@@ -275,7 +318,7 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
                   </tr>
                 </thead>
                 <tbody>
-                  {legacy.style_compare.rows.map((r) => (
+                  {styleRows.map((r) => (
                     <tr key={r.key} className={cn("border-b border-border/30 last:border-0", r.key === "SPREAD" && "bg-muted/30 font-semibold")}>
                       <td className="px-2 py-2">{r.label}</td>
                       <td className={cn("px-2 py-2 text-right font-mono", pctColor(r.day_pct))}>
@@ -290,7 +333,9 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
               </table>
             </div>
           )}
-          {legacy.style_compare.note && <p className="mt-2 text-[11px] text-muted-foreground">{legacy.style_compare.note}</p>}
+          {liveStyleUsed
+            ? <p className="mt-2 text-[11px] text-muted-foreground">当日风格值取实时趋势块（东财/腾讯指数日线）；历史归档缺失时使用，未用今日快照补历史日。</p>
+            : legacy.style_compare.note && <p className="mt-2 text-[11px] text-muted-foreground">{legacy.style_compare.note}</p>}
         </GlassCard>
       </div>
 
@@ -344,6 +389,137 @@ export function MarketStructureSection({ legacy }: { legacy: DailyReviewLegacyRe
           </p>
         )}
         {legacy.industry_perf.note && <p className="mt-1.5 text-[11px] text-muted-foreground">{legacy.industry_perf.note}</p>}
+      </GlassCard>
+    </div>
+  );
+}
+
+
+/** 历史态:SQLite 指数日线归档里的中长线位置(不是实时快照) */
+export function HistoricalIndexTrendSection({ legacy }: { legacy: DailyReviewLegacyResponse | null }) {
+  const rows = legacy?.trend_indices.rows ?? [];
+  const above = (v: boolean | null) => v === null ? <span className="text-muted-foreground/50">—</span>
+    : <span className={v ? "text-danger" : "text-success"}>{v ? "上" : "下"}</span>;
+  return (
+    <GlassCard className="min-w-0">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <h3 className="text-sm font-semibold">历史指数中长期位置</h3>
+          <LegacyInfoTip title="历史指数中长期位置"
+            text="收盘、N 日涨跌、年初至今、离一年高点与 20/60/250 日均线全部由 SQLite 指数日线归档按固定公式计算；不是实时快照，也不补未来数据。" />
+        </div>
+        {legacy?.meta.resolved_date && <span className="text-[11px] text-muted-foreground">{legacy.meta.resolved_date}</span>}
+      </div>
+      {rows.length === 0 ? (
+        <p className="py-3 text-xs text-muted-foreground">{legacy?.trend_indices.note || "所选日期没有可用的指数日线归档。"}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="border-b border-border/50 text-left text-[11px] text-muted-foreground">
+                <th className="whitespace-nowrap px-2 py-1.5 font-medium">指数</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">收盘</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">当日</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">5 日</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">20 日</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">60 日</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">250 日</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">年初至今</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-right font-medium">离一年高点</th>
+                <th className="whitespace-nowrap px-2 py-1.5 text-center font-medium">20 / 60 / 250 日线</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r: LegacyIndexTrendRow) => (
+                <tr key={r.code} className="border-b border-border/30 last:border-0">
+                  <td className="whitespace-nowrap px-2 py-2 font-medium">{r.name}</td>
+                  <td className="px-2 py-2 text-right font-mono">{r.close == null ? "—" : r.close.toLocaleString("zh-CN", { maximumFractionDigits: 2 })}</td>
+                  {[r.change_pct, r.r5, r.r20, r.r60, r.r250, r.ytd, r.off_high_pct].map((v, i) => (
+                    <td key={i} className={cn("whitespace-nowrap px-2 py-2 text-right font-mono", pctColor(v))}>{pctText(v)}</td>
+                  ))}
+                  <td className="whitespace-nowrap px-2 py-2 text-center font-mono">
+                    {above(r.above_ma20)} / {above(r.above_ma60)} / {above(r.above_ma250)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {legacy?.trend_indices.note && <p className="mt-2 text-[11px] text-muted-foreground">{legacy.trend_indices.note}</p>}
+    </GlassCard>
+  );
+}
+
+/** 历史态:逐股资金归档里的行业净额与成交额榜(不是实时榜单) */
+export function HistoricalFlowSection({ legacy }: { legacy: DailyReviewLegacyResponse | null }) {
+  const f = legacy?.history_flows;
+  if (!f?.available) {
+    return <GlassCard><p className="py-3 text-xs text-muted-foreground">{f?.note || "所选日期没有逐股资金归档。"}</p></GlassCard>;
+  }
+  const flowRow = (label: string, value: number | null, pct: number | null) => (
+    <div key={label} className="flex items-center gap-3 border-b border-border/30 pb-1.5 text-sm last:border-0">
+      <span className="min-w-0 flex-1 truncate" title={label}>{label}</span>
+      <span className={cn("font-mono text-xs", pctColor(pct))}>{pctText(pct)}</span>
+      <span className={cn("w-24 text-right font-mono text-xs", pctColor(value))}>{signedYi(value)}</span>
+    </div>
+  );
+  return (
+    <div className="space-y-4">
+      <GlassCard>
+        <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-sm font-semibold">历史行业资金 · 逐股归档</h3>
+            <LegacyInfoTip title="历史行业资金"
+              text="按证监会行业汇总逐股四档净额；净额 = 超大单 + 大单 + 小单 + 散单。旁列是行业内有效个股等权当日涨跌，不是行业指数涨跌。" />
+          </div>
+          <span className="text-[11px] text-muted-foreground">{legacy?.meta.resolved_date}</span>
+        </div>
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <h4 className="mb-2 text-xs font-semibold text-danger">净流入居前</h4>
+            <div className="space-y-1.5">{f.net_inflow.length === 0 ? <p className="text-xs text-muted-foreground">没有净流入行业</p> : f.net_inflow.map(x => flowRow(x.industry, x.total_net, x.ew_day_pct))}</div>
+          </div>
+          <div>
+            <h4 className="mb-2 text-xs font-semibold text-success">净流出居前</h4>
+            <div className="space-y-1.5">{f.net_outflow.length === 0 ? <p className="text-xs text-muted-foreground">没有净流出行业</p> : f.net_outflow.map(x => flowRow(x.industry, x.total_net, x.ew_day_pct))}</div>
+          </div>
+        </div>
+        <p className="mt-2 text-[11px] text-muted-foreground">{f.note}</p>
+      </GlassCard>
+
+      <GlassCard>
+        <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-sm font-semibold">成交额居前 20 · 逐股归档</h3>
+            <LegacyInfoTip title="历史成交额榜"
+              text="按逐股四档成交额合计排序；名称来自同交易日归档名录，缺名录时只显示代码。该合计与交易所官方成交额有差异，不是官方排名。" />
+          </div>
+          <span className="text-[11px] text-muted-foreground">{legacy?.meta.resolved_date}</span>
+        </div>
+        {f.turnover_top.length === 0 ? <p className="py-3 text-xs text-muted-foreground">没有可排序的逐股成交额。</p> : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border/50 text-left text-xs text-muted-foreground">
+                  {["#", "名称", "成交额", "涨跌", "行业"].map(h => <th key={h} className="whitespace-nowrap px-2 py-2 font-medium">{h}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {f.turnover_top.map((s, i) => (
+                  <tr key={s.symbol} className="border-b border-border/30 last:border-0">
+                    <td className="px-2 py-2 font-mono text-xs text-muted-foreground/50">{i + 1}</td>
+                    <td className="whitespace-nowrap px-2 py-2"><span className="font-medium">{s.name || s.symbol}</span> <span className="text-xs text-muted-foreground/60">{s.symbol}</span></td>
+                    <td className="whitespace-nowrap px-2 py-2 font-mono">{fmtYi(s.amount)}</td>
+                    <td className={cn("px-2 py-2 font-mono", pctColor(s.return_pct))}>{pctText(s.return_pct)}</td>
+                    <td className="whitespace-nowrap px-2 py-2 text-xs text-muted-foreground">{s.industry || "未分类"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="mt-2 text-[11px] text-muted-foreground">未归档的龙虎榜、逐日涨停池与连板梯队不在本表；历史态不以 0 或空榜代替。</p>
       </GlassCard>
     </div>
   );

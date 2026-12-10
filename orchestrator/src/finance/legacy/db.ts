@@ -180,6 +180,27 @@ export class LegacyData {
     finally { releaseReader(this.paths.sqlite, reader); }
   }
   get available() { return this.reader !== null; }
+  /** File identity used by narrow per-day facts; changes on replacement, not on WAL commit. */
+  fileSignature(): string {
+    try {
+      const st = fs.statSync(this.paths.sqlite, { bigint: true });
+      return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
+    } catch { return "none"; }
+  }
+  /** Cache key that changes on commit (WAL included) and on database replacement. */
+  cacheKey(): string {
+    const reader = this.reader;
+    if (!reader) return "none";
+    try {
+      const st = fs.statSync(this.paths.sqlite, { bigint: true });
+      let wal = "0";
+      try {
+        const w = fs.statSync(`${this.paths.sqlite}-wal`, { bigint: true });
+        wal = `${w.size}:${w.mtimeNs}`;
+      } catch { /* no WAL */ }
+      return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${wal}:${String(dataVersion(reader.db))}`;
+    } catch { return `reader:${reader.id}`; }
+  }
   all(sql: string, args: SQLInputValue[] = [], label = "历史 SQLite 查询", ttl = 25_000): Row[] {
     const reader = this.reader;
     if (!reader) return [];
@@ -187,7 +208,7 @@ export class LegacyData {
     try {
       const run = () => reader.db.prepare(sql).all(...args);
       if (!ttl) return run();
-      const version = this.snapshotVersion ?? dataVersion(reader.db);
+      const version = this.snapshotVersion ?? this.cacheKey();
       return cached(`sqlite:${reader.id}:${version}\0${sql}\0${JSON.stringify(args)}`,run,ttl);
     } catch { this.gap(`${label}不可用`); return []; }
   }
@@ -283,14 +304,32 @@ with duckdb.connect(sys.argv[1],read_only=True,config={'threads':2}) as db:
           FROM index_daily WHERE baostock_code=? AND trade_date BETWEEN ? AND ? ORDER BY trade_date""", [a,b,c]).fetchall()
 print(json.dumps(rows, allow_nan=False))
 `;
+async function pitLastDay(d: LegacyData, mode: "structure" | "index"): Promise<string | null> {
+  const table = mode === "structure" ? "bars" : "index_daily";
+  const key = `pit:last:${d.paths.duckdb}:${table}`;
+  try {
+    return await cachedRead(key, async () => {
+      const r = await runProcess(d.paths.python, ["-c",
+        `import duckdb,sys\nwith duckdb.connect(sys.argv[1],read_only=True) as db:\n print(db.execute("select max(trade_date) from ${table}").fetchone()[0])`,
+        d.paths.duckdb], { cwd: d.paths.root, timeout: 4000, max: 200 });
+      const value = r.code === 0 ? r.stdout.trim() : "";
+      return validDay(value) ? value : null;
+    });
+  } catch { return null; }
+}
 export async function pitRows(d: LegacyData, mode: "structure" | "index", a: string, b = "", c = "", signal?:AbortSignal): Promise<unknown[][]> {
-  if (!d.pythonExists || !accessible(d.paths.duckdb)) { d.gap("历史 PIT DuckDB 或 Python 不可用"); return []; }
+  if (!d.pythonExists || !accessible(d.paths.duckdb)) { d.gap("本地 PIT DuckDB 或 Python 不可用"); return []; }
+  const last = await pitLastDay(d, mode);
+  if (last && b && b > last) {
+    d.gap(`本地 PIT ${mode === "structure" ? "结构库" : "指数日线"}仅覆盖至 ${last}，未覆盖所选日`);
+    return [];
+  }
   const key = `pit:${d.paths.duckdb}:${mode}:${a}:${b}:${c}`;
   const pending = cachedRead(key, async () => {
     const r = await runProcess(d.paths.python,["-c",pitCode,d.paths.duckdb,mode,a,b,c],{ cwd:d.paths.root,timeout:6000,max:3_000_000,signal });
     if (r.code !== 0) return null;
     try { const v: unknown = JSON.parse(r.stdout); return Array.isArray(v) ? v as unknown[][] : null; } catch { return null; }
   },signal);
-  try { const r = await pending; if (r === null) d.gap("历史 PIT DuckDB 查询失败或超时"); return r ?? []; }
-  catch { signal?.throwIfAborted(); d.gap("历史 PIT DuckDB 查询不可用"); return []; }
+  try { const r = await pending; if (r === null) d.gap(mode === "index" ? "本地 PIT 指数日线查询失败或超时" : "本地 PIT DuckDB 查询失败或超时"); return r ?? []; }
+  catch { signal?.throwIfAborted(); d.gap("本地 PIT DuckDB 查询不可用"); return []; }
 }

@@ -211,6 +211,45 @@ export interface DailyEventSlotGroup {
   items: DailyEventItem[];
 }
 
+export interface LegacyIndexTrendRow {
+  code: string; name: string;
+  close: number | null; change_pct: number | null;
+  r5: number | null; r20: number | null; r60: number | null; r250: number | null;
+  ytd: number | null; off_high_pct: number | null;
+  ma20: number | null; ma60: number | null; ma250: number | null;
+  above_ma20: boolean | null; above_ma60: boolean | null; above_ma250: boolean | null;
+}
+
+export interface LegacyHistoryFlows {
+  available: boolean;
+  source: "stock_archive";
+  amount_source: "sina_moneyflow";            // 四档金额/净额：新浪
+  return_source: "eastmoney_change_rate";     // 逐股涨跌幅：东财 RPT_VALUEANALYSIS_DET.CHANGE_RATE
+  stocks: number; industries: number; unclassified: number;
+  unclassified_amount: number | null;         // 未分类/空行业金额；不进具名行业排名
+  amount: number | null;              // 逐股四档成交额合计（元，含未分类）
+  classified_amount: number | null;   // 具名行业合计（元）
+  turnover: number | null;           // 所选市场官方成交额（元）
+  amount_coverage_pct: number | null;// 逐股合计 / 官方成交额；可 >100，不据此调整
+  classified_coverage_pct: number | null; // 具名行业合计 / 官方成交额
+  valid_scopes: string[];             // 当日涨跌幅审计通过、可用的 scope
+  buckets: { key: number; label: string; count: number }[]; // 保留 23 键；11/-11 为 0，前端只展示 21 档，独立池另列
+  bucket_covered: number;             // 可计算涨跌幅档的股票数
+  bucket_unknown: number;             // 缺审计/空涨跌幅的股票数
+  limit_pool_available: boolean;      // 独立涨停/跌停池是否可用；不表示已与 21 档互斥去重
+  bucket_scope: "ALL" | "SSE" | "SZSE" | "BSE";
+  bucket_sample: number;              // 本口径参与分档的股票数
+  bucket_exclusive: boolean;          // 保留字段；当前恒为 false，21 档不与独立池宣称互斥
+  limit_pool_scope: "ALL_A" | null;   // 只有全 A 才应用全国池
+  net_inflow: { industry: string; stock_count: number; total_net: number | null;
+    large_net: number | null; amount: number | null; ew_day_pct: number | null }[];
+  net_outflow: { industry: string; stock_count: number; total_net: number | null;
+    large_net: number | null; amount: number | null; ew_day_pct: number | null }[];
+  turnover_top: { symbol: string; name: string | null; amount: number;
+    return_pct: number | null; industry: string | null }[]; // 未分类股票保留在榜内，industry=null
+  note: string | null;
+}
+
 export interface DailyReviewLegacyResponse {
   meta: LegacyMeta;
   market: MarketFilter;
@@ -242,12 +281,47 @@ export interface DailyReviewLegacyResponse {
   indices: LegacyIndexSnapshot[];
   market_compare: MarketCompareRow[];
   stock_dist: {
+    // source 指中位数/±3% 的来源；counts_source 指涨跌家数来源。两者可不同：
+    // 2026-12-09 的中位数来自收盘补充归档，涨跌家数来自已审计逐股归档。
+    // stock_archive 的涨跌幅来自东财 CHANGE_RATE（独立日行情），金额来自新浪。
+    source: "official" | "stock_archive" | null;
+    counts_source: "official" | "stock_archive" | null;
+    return_source: "eastmoney_change_rate" | null;
+    amount_source: "sina_moneyflow" | null;
     rows: StockDistRow[];
     note: string | null;
   };
   style_compare: {
     rows: StyleCompareRow[];
     note: string | null;
+  };
+  trend_indices: {
+    rows: LegacyIndexTrendRow[];
+    note: string | null;
+  };
+  margin_history: {
+    date: string | null;
+    scopes: number;                  // 有融资披露的交易所数，最多 3
+    buy: number | null;              // 融资买入（元）
+    repay: number | null;            // 融资偿还（元）
+    net: number | null;              // 融资净买入（元）
+    note: string;
+  };
+  history_flows: LegacyHistoryFlows;
+  shortline_history: {
+    available: boolean;
+    date: string | null;
+    limit_up: number | null; limit_down: number | null;
+    broken: number | null; broken_rate: number | null;
+    highest_board: number | null;
+    boards: { board: number; count: number }[];
+    promotion_base: number | null; promotion_promoted: number | null; promotion_rate: number | null;
+    money_effect_sample: number | null; money_effect_avg_ret: number | null; money_effect_median_ret: number | null; deep_loss5: number | null;
+    dragon_rows: number | null; dragon_stocks: number | null;
+    dragon_detail_pointer: string | null;  // 同日原始行指针，不复制明细
+    dragon_detail_available: boolean;
+    fetched_at: string | null;
+    note: string;
   };
   industry_perf: {
     day_top: IndustryPerfItem[];
@@ -280,6 +354,10 @@ export interface DailyReviewLegacyResponse {
 ---
 
 ## 3. 视图 3：`market_trends`（M2）
+
+历史短线事实（2026-12-10 起）：`shortline_history` 从 `vra_review_close(kind='shortline_facts')` 读取按日压缩事实，只含涨跌停/炸板/最高板/连板分布/1进2/赚钱效应（平均与中位分列）/龙虎榜条数，保留原始快照引用，不保存全量池；无该行时 `available=false`，不得把 0 当事实。分所请求一律 `available=false`，全国池不混入分所。`history_flows.buckets` 的 21 档来自同日东财 CHANGE_RATE；全 A 时 21 档保持真实收益档，涨停/跌停作为独立池另列（不扣减、不宣称互斥）；分所只展示本所 21 档，独立池留空。`review_facts` 在收盘保存入口自动调用，同日合并保留旧字段，错日/缺源不覆盖。
+
+历史缺口恢复规则（2026-12-10 起）：官方市场宽度停在 2026-12-07，PIT 结构库与 PIT 指数日线停在 2026-09-24；对**已过去的交易日**，只有精确到 `trade_date × scope_id` 的 `sina_flow_quality` 审计行、且该 scope 的归档非空涨跌幅数量与 `traded_count` 在 0.5% 首日上市容差内一致时，才用逐股归档补该 scope 的涨跌家数/中位数。一个日期的一所审计不能放行另一所或整窗；行业等权必须同一天沪深两所都通过，5 日窗口逐日检查，不足即空。最新交易日不把当日归档当作东财当日分所家数，保留缺口。`trend_indices` 只读 SQLite 指数日线归档（5 个指数）；`history_flows` 只对历史交易日返回。未来日期、早于归档起点的日期返回 400。
 
 每日复盘另用 `POST /view/review_dashboard` 加载页面数据包，请求体含 `action: "load"`、可选的 `mode: "live"` 和 `refresh: true`。交易日北京时间 15:35 之后可复用同日收盘快照，此时响应额外返回 `close_saved_at`。盘中沿用当期取数，显式刷新重新请求。15:40 的收盘摘要复用同一份取数结果，在本机只保留最近一个收盘数据包。历史交易日的查询由 `daily_review_legacy` 处理。
 
@@ -611,4 +689,4 @@ export interface AgentSnapshotResponse {
 }
 ```
 
-当行业归档缺少前序数据时，收盘同步可分别补存交易所指数风格、沪深个股涨跌分布和新浪市场分档汇总。补充表按日期和指标类型读取，仅在对应原归档缺失时使用。资金明细按当日挂牌名录、当时已公布的行业分类及有日期的新浪逐股记录归档。行业合计、上市板块和个股下钻使用同一份明细。历史日期缺少收盘留存的单边买卖额时保留空值。新浪报价与行情收盘价的差异随资金读数展示。
+当行业归档缺少前序数据时，收盘同步可分别补存交易所指数风格、沪深个股涨跌分布和新浪市场分档汇总。补充表按日期和指标类型读取，仅在对应原归档缺失时使用。资金明细按当日挂牌名录、当时已公布的行业分类及有日期的新浪逐股记录归档；其中金额/净额来自新浪，逐股涨跌幅由同日 `RPT_VALUEANALYSIS_DET.CHANGE_RATE` 写入，是独立日行情而非新浪报价。行业合计、上市板块和个股下钻使用同一份明细；空行业和字符串“未分类”不进入具名行业排名/覆盖分子，但保留在个股成交额榜。历史日期缺少收盘留存的单边买卖额时保留空值。新浪资金表报价与东财收盘价的差异随资金读数展示（仅价格对照，不改变涨跌幅来源）。

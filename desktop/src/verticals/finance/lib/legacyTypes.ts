@@ -120,6 +120,71 @@ export interface StockDistRow {
   below3_pct: number | null;
 }
 
+export interface LegacyIndexTrendRow {
+  code: string;
+  name: string;
+  close: number | null;
+  change_pct: number | null;
+  r5: number | null;
+  r20: number | null;
+  r60: number | null;
+  r250: number | null;
+  ytd: number | null;
+  off_high_pct: number | null;
+  ma20: number | null;
+  ma60: number | null;
+  ma250: number | null;
+  above_ma20: boolean | null;
+  above_ma60: boolean | null;
+  above_ma250: boolean | null;
+}
+
+export interface LegacyHistoryIndustryFlow {
+  industry: string;
+  stock_count: number;
+  total_net: number | null;
+  large_net: number | null;
+  amount: number | null;
+  ew_day_pct: number | null;
+}
+
+export interface LegacyHistoryTurnoverStock {
+  symbol: string;
+  name: string | null;
+  amount: number;
+  return_pct: number | null;
+  industry: string | null;
+}
+
+export interface LegacyHistoryFlows {
+  available: boolean;
+  source: "stock_archive";
+  amount_source: "sina_moneyflow";
+  return_source: "eastmoney_change_rate";
+  stocks: number;
+  industries: number;
+  unclassified: number;
+  unclassified_amount: number | null;
+  amount: number | null;
+  classified_amount: number | null;
+  turnover: number | null;
+  amount_coverage_pct: number | null;
+  classified_coverage_pct: number | null;
+  valid_scopes: string[];
+  buckets: { key: number; label: string; count: number }[];
+  bucket_covered: number;
+  bucket_unknown: number;
+  bucket_scope: "ALL" | "SSE" | "SZSE" | "BSE";
+  bucket_sample: number;
+  bucket_exclusive: boolean;
+  limit_pool_scope: string | null;
+  limit_pool_available: boolean;
+  net_inflow: LegacyHistoryIndustryFlow[];
+  net_outflow: LegacyHistoryIndustryFlow[];
+  turnover_top: LegacyHistoryTurnoverStock[];
+  note: string | null;
+}
+
 export interface StyleCompareRow {
   key: "HS300" | "CSI1000" | "SPREAD";
   label: string;
@@ -209,12 +274,52 @@ export interface DailyReviewLegacyResponse {
   indices: LegacyIndexSnapshot[];
   market_compare: MarketCompareRow[];
   stock_dist: {
+    source?: "official" | "stock_archive" | null;
+    counts_source?: "official" | "stock_archive" | null;
+    return_source?: "eastmoney_change_rate" | null;
+    amount_source?: "sina_moneyflow" | null;
     rows: StockDistRow[];
     note: string | null;
   };
   style_compare: {
     rows: StyleCompareRow[];
     note: string | null;
+  };
+  trend_indices: {
+    rows: LegacyIndexTrendRow[];
+    note: string | null;
+  };
+  margin_history?: {
+    date: string | null;
+    scopes: number;
+    buy: number | null;
+    repay: number | null;
+    net: number | null;
+    note: string;
+  };
+  history_flows: LegacyHistoryFlows;
+  shortline_history: {
+    available: boolean;
+    date: string | null;
+    limit_up: number | null;
+    limit_down: number | null;
+    broken: number | null;
+    broken_rate: number | null;
+    highest_board: number | null;
+    boards: { board: number; count: number }[];
+    promotion_base: number | null;
+    promotion_promoted: number | null;
+    promotion_rate: number | null;
+    money_effect_sample: number | null;
+    money_effect_avg_ret: number | null;
+    money_effect_median_ret: number | null;
+    deep_loss5: number | null;
+    dragon_rows: number | null;
+    dragon_stocks: number | null;
+    dragon_detail_pointer: string | null;
+    dragon_detail_available: boolean;
+    fetched_at: string | null;
+    note: string;
   };
   industry_perf: {
     day_top: IndustryPerfItem[];
