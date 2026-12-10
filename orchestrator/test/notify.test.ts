@@ -283,6 +283,18 @@ test("推送过滤:静默时段只进收件箱;24 小时内同一条不重复推
   } finally { clean(ctx); }
 });
 
+test("入箱时间记录投递而非任务开始时刻", async () => {
+  const ctx = tmpCtx();
+  try {
+    const start = sh('2005-01-03T15:40'), before = Date.now();
+    await tick(ctx, {now: start, def: harness().def});
+    const item = inbox(ctx).items[0]!;
+    assert.equal(item.at, start.toISOString());
+    const visible = Date.parse(item.available_at ?? '');
+    assert.ok(before <= visible && visible <= Date.now());
+  } finally { clean(ctx); }
+});
+
 test("手动运行不会让当天的定时运行被跳过", async () => {
   const ctx = tmpCtx();
   try {

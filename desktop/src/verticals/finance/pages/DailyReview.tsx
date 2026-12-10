@@ -1094,7 +1094,7 @@ export function DailyReview() {
                   ))}
                 </div>
               )}
-              {F && <p className="mt-2 text-[11px] text-muted-foreground">{F.source === "新浪" ? "新浪口径：净额 = 流入 − 流出，行业是新浪自己的分类，和东财「主力净额」不是一个算法。" : "东财口径：主力净额（超大单 + 大单），全市场行业板块。"}按净额正负分流入 / 流出。</p>}
+              {F && <p className="mt-2 text-[11px] text-muted-foreground">{F.source === "新浪" ? "新浪口径：净额 = 流入 − 流出，行业是新浪自己的分类，和东财「主力净额」不是一个算法。" : "东财口径：主力净额（超大单 + 大单），全市场行业板块。"}按净额正负分流入 / 流出。金额是供应商估算，未独立核实；旁列是同一榜单的板块涨幅，不是独立逐股收盘涨跌幅。</p>}
             </GlassCard>
 
             <GlassCard className="mb-4">

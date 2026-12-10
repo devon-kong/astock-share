@@ -132,7 +132,7 @@ export async function holdingsView(ctx: ServiceContext, query: Record<string, st
 }
 
 function buildView(ctx: ServiceContext, method: CostMethod, now: Date): HoldingsView {
-  const snap = ledgerSnapshot(ctx);
+  const snap = ledgerSnapshot(ctx, ["trade", "position"]);
   const tradeRecs = snap.records.trade ?? [];
   const bad = new Map((snap.issues.trade ?? []).map((i) => [i.id, i.why]));
   const all = tradeRecs.map(tradeOf);

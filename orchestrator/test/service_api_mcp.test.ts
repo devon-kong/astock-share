@@ -12,6 +12,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { createApiServer, resolveToken, isLoopbackHost } from "../src/api.ts";
 import { ServiceError, assertArgs, chatSend, debateStart, fetchEndpoint, guidedToolTurn, ingestFiles, ledgerList, ledgerSnapshot, ledgerUpsert, getEvidence, getReport, knowledgeRecall, listEndpoints, listRuns, listTools, runToolRequest, redact, researchEnv, researchRuntimeEnv, researchStatus, safePath, startResearch, translateHeadlines, type ServiceContext, displayUrl } from "../src/service.ts";
 import { writeJson } from "../src/fsutil.ts";
+import { readMcpFetchFile } from "../src/mcp_envelope_store.ts";
+import { resetSnapshotMemory, snapshotKey, writeSnapshot } from "../src/snapshot.ts";
 import { reserveResearch, readResearchControl, updateResearchControl } from "../src/research_control.ts";
 import { detectPython } from "../src/init.ts";
 import { addReport } from "../src/report_library.ts";
@@ -1143,6 +1145,76 @@ test("single-flight 取消只影响该订阅者;全部取消后可立即重试",
     assert.ok((await settled).every(r => r.status === "rejected"));
     assert.equal((await fresh).exit_code, 0, "旧任务收尾不能删除或取消新任务");
   } finally { fs.rmSync(ctx.repoRoot, { recursive: true, force: true }); }
+});
+
+test("MCP 同会话并发共用取数，不同会话证据、调用记录和离线缓存相互独立", async t => {
+  const ctx = fakeCtx();
+  t.after(() => {
+    assert.equal(path.dirname(ctx.repoRoot), os.tmpdir().replace(/\/$/, ""));
+    assert.match(path.basename(ctx.repoRoot), /^vra-svc-[a-zA-Z0-9]+$/);
+    fs.rmSync(ctx.repoRoot, { recursive: true, force: true });
+  });
+  const req = { endpoint:"tx_quotes_batch", args:{ codes:["300308"] }, consistency:{ mode:"fresh" as const } };
+  const [a, joined, b] = await Promise.all(["a","a","b"].map(session => fetchEndpoint(ctx, {...req,session})));
+  assert.equal(a, joined);
+  assert.notEqual(a, b);
+  for (const [session, result] of [["a",a],["b",b]] as const) {
+    assert.equal(result.exit_code, 0);
+    assert.equal(result.out_dir, `mcp/${session}`);
+    const dir = path.join(ctx.dataRoot,result.out_dir);
+    const [call,...extras] = fs.readdirSync(path.join(dir,"calls"));
+    assert.equal(extras.length,0);
+    assert.ok(call);
+    const saved = readMcpFetchFile(dir,`calls/${call}`);
+    assert.deepEqual(readMcpFetchFile(dir,`fetch/${req.endpoint}.json`),result.envelope);
+    assert.equal(saved.endpoint,req.endpoint);
+    assert.deepEqual(saved.args,req.args);
+    assert.equal(saved.out_dir,result.out_dir);
+    assert.deepEqual(saved.envelope,result.envelope);
+    const ref = (result.envelope.evidence as { raw_ref: string }[])[0]!.raw_ref;
+    assert.equal(fs.readFileSync(path.join(dir,ref),"utf8"),"{}");
+    resetSnapshotMemory();
+    assert.deepEqual(await fetchEndpoint(ctx,{...req,session,consistency:{mode:"cache_only"}}), {...result,cached:true});
+  }
+  const dir = path.join(ctx.dataRoot,"mcp","a");
+  const pool = path.join(dir,".envelopes-v1");
+  const [content] = fs.readdirSync(pool);
+  assert.ok(content);
+  fs.writeFileSync(path.join(pool,content),"corrupt");
+  for (const session of ["a","c"]) {
+    await assert.rejects(fetchEndpoint(ctx,{...req,session,consistency:{mode:"cache_only"}}),
+      (e:unknown) => e instanceof ServiceError && e.code === "no_snapshot");
+  }
+  assert.deepEqual(await fetchEndpoint(ctx,{...req,session:"b",consistency:{mode:"cache_only"}}),{...b,cached:true});
+});
+
+test("旧内联快照离线按原归属读取，失败调用可回放但不覆盖成功快照", async t => {
+  const ctx = fakeCtx();
+  t.after(() => fs.rmSync(ctx.repoRoot,{ recursive:true,force:true }));
+  const endpoint = "tx_quotes_batch", args = { codes:["300308"] }, session = "old";
+  const req = { endpoint,args,session,consistency:{ mode:"cache_only" as const } };
+  const previous = { exit_code:0,duration_ms:0,stderr_tail:"",cached:false,
+    fetched_at:new Date().toISOString(),out_dir:`mcp/${session}`,
+    envelope:{ script:endpoint,status:"ok",evidence:[{value:1}] } };
+  const snap = writeSnapshot(ctx.dataRoot,snapshotKey(endpoint,"",args),{endpoint,symbol:""},previous,()=>true)!;
+  resetSnapshotMemory();
+  assert.deepEqual(await fetchEndpoint(ctx,req),{...previous,cached:true,fetched_at:snap.fetched_at});
+  for (const owner of ["other","default"]) {
+    await assert.rejects(fetchEndpoint(ctx,{...req,session:owner}),
+      (e:unknown) => e instanceof ServiceError && e.code === "no_snapshot");
+  }
+  // Point the fixture at a valid failed envelope rather than a subprocess transport error.
+  fs.writeFileSync(path.join(ctx.repoRoot,".agents/skills/data-access/scripts/fetch_endpoint.py"),
+    `import json,sys\nprint(json.dumps({'script':'${endpoint}','status':'failed','errors':['fixture unavailable'],'evidence':[]}))\nsys.exit(3)\n`);
+  const failed = await fetchEndpoint(ctx,{...req,consistency:{mode:"fresh"}});
+  assert.equal(failed.exit_code,3);
+  const root = path.join(ctx.dataRoot,"mcp",session);
+  const [file] = fs.readdirSync(path.join(root,"calls"));
+  assert.ok(file);
+  assert.deepEqual(readMcpFetchFile(root,`calls/${file}`).envelope,failed.envelope);
+  assert.deepEqual(readMcpFetchFile(root,`fetch/${endpoint}.json`),failed.envelope);
+  resetSnapshotMemory();
+  assert.deepEqual(await fetchEndpoint(ctx,req),{...previous,cached:true,fetched_at:snap.fetched_at});
 });
 
 test("🔴 cache_only 没快照就报错,绝不偷偷联网", async () => {

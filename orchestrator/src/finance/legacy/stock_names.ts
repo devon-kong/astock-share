@@ -1,17 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { readMarketArchive } from "./archive.ts";
 import { gunzipSync } from "node:zlib";
 import { cached, obj, readJson, text, validDay } from "./db.ts";
 
 function archive(root: string, ref: unknown) {
   const { path: relative, digest } = obj(ref);
   if (typeof relative !== "string" || typeof digest !== "string") return null;
-  const base = fs.realpathSync(path.join(root,"data/raw")) + path.sep;
-  const file = fs.realpathSync(path.resolve(root,relative));
-  if (!file.startsWith(base) || fs.statSync(file).size > 10_000_000) return null;
-  const raw=fs.readFileSync(file);
-  return createHash("sha256").update(raw).digest("hex") === digest ? raw : null;
+  if (!relative.replaceAll("\\", "/").startsWith("data/raw/")) return null;
+  return readMarketArchive(root,relative,digest,10_000_000);
 }
 
 /** Same dated name sources as the old industry view; never look up a future roster or go online. */

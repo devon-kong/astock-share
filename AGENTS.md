@@ -103,6 +103,7 @@ scripts/start --remote --no-open --public-url https://<平台给页面端口(默
 | 取数脚本、端点与数据源 | [`.agents/skills/data-access/SKILL.md`](.agents/skills/data-access/SKILL.md) |
 | 确定性计算函数契约 | [`calc/SPEC.md`](calc/SPEC.md) |
 | 研究运行的磁盘契约(manifest / evidence / calculations / report) | [`methodology/constitution.md`](methodology/constitution.md) §4 |
+| 市场库、本机个人 Agent 专项授权、盘前盘后模板和归档 | [操作手册](docs/local-agent.md) / [项目 Skill](.agents/skills/personal-market-agent/SKILL.md)。只有主人明确授权的外部个人 Agent 可走专项持仓/成交接口；不是给内置 AI 或 MCP 开放台账。 |
 | 开发期验证 | [`docs/development-validation.md`](docs/development-validation.md) |
 
 ## 5. 改代码前

@@ -23,6 +23,7 @@ import { NOFOLLOW_FLAG, restrictPrivateFile } from "./fsutil.ts";
 import { resumeUnifiedTask, runUnifiedTask } from "./task_service.ts";
 import { deepTargetResolverFor } from "./deep_target_registry.ts";
 import { notifyAction, notifyOverview, startScheduler } from "./notify.ts";
+import { authorizeLocalOp } from './local_caps.ts';
 import { isLocalOnlyView, runView, runViewAction } from "./views.ts";
 
 
@@ -199,7 +200,16 @@ export function createApiServer(ctx: ServiceContext, opts: { token: string; cook
       const url = new URL(req.url ?? "/", "http://localhost");
       const cs = crossSiteReject(req);
       if (cs) return send(res, cs.code, { error: cs.error });
-      // 鉴权:Bearer 对所有路由有效;Cookie(由 /login 用 token 换取)只对 COOKIE_GET_ROUTES 白名单里的只读 GET 有效(POST / 其它 GET 仍只认 Bearer,防 CSRF)
+      if (url.pathname.startsWith('/local-op/')) {
+        if (!isDirectLoopback(req) || req.method!=='POST' || url.search) return send(res,403,{error:'local_direct_required'});
+        const run=authorizeLocalOp(ctx.dataRoot,req.headers.authorization,url.pathname.slice(10));
+        if (!run) return send(res,403,{error:'scope_not_granted'});
+        const body=await readBody(req);
+        // Do not reflect input, storage exceptions or any other local records.
+        try { return await withRequestAbort(req,res,async signal=>send(res,200,await run(ctx,body,signal))); }
+        catch(e){const conflict=typeof e==='object' && e!==null && 'code' in e && e.code==='conflict';return send(res,conflict?409:400,{error:conflict?'key_conflict':'operation_failed'});}
+      }
+      // Ordinary routes use the service bearer; the cookie is accepted only for allowlisted GETs.
       const bearerOk = (req.headers.authorization ?? "") === `Bearer ${opts.token}`;
       if (req.method === "GET" && url.pathname === "/login") {
         if (!cookieLogin) return send(res, 404, { error: "cookie login disabled (non-loopback bind)" });

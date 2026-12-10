@@ -1,6 +1,7 @@
 import { LegacyData, change, choice, dayParam, mean, num, pitRows, shiftDay, sum, validDay } from "./db.ts";
 import { INDEX, INDEX_CODES, SCOPE, connectData, connectDay, fundamentals, key, largeNet, marketFlows, marketParam, marketScopes, pearson, sqliteQuotes, totalNet, type Quote } from "./market.ts";
 import { indexEndpoint } from "./live.ts";
+import { flowQualityRange } from "./flow_quality.ts";
 import { ServiceError, type ServiceContext } from "../../service.ts";
 
 const indexFrom = { "000300":"2005-01-04", "000905":"2007-01-15", "000852":"2014-10-17", "399006":"2010-06-01", "000688":"2020-07-23" };
@@ -86,7 +87,14 @@ export async function marketTrends(ctx: ServiceContext,q: Record<string,string>,
     }
     if (selected.has("flow")) {
       const rows=marketFlows(d,fromDate,end), r=(date:string)=>rows.get(key(date,SCOPE[market]));
-      flow={dates,large_net:grouped.map(g=>sum(g.map(date=>largeNet(r(date))))),total_net:grouped.map(g=>sum(g.map(date=>totalNet(r(date)))))};
+      const audits=flowQualityRange(d,fromDate,end,SCOPE[market]);
+      const quoteDifferences=(date:string)=>num((audits.get(date) ?? (r(date)?.supplemental ? r(date) : undefined))?.price_differences);
+      const quality=grouped.map(g=>({days_compared:g.filter(date=>quoteDifferences(date)!==null).length,
+        days_different:g.filter(date=>(quoteDifferences(date) ?? 0)>0).length,days_total:g.length}));
+      flow={dates,quality,large_net:grouped.map(g=>sum(g.map(date=>largeNet(r(date))))),total_net:grouped.map(g=>sum(g.map(date=>totalNet(r(date)))))};
+      const different=quality.reduce((n,r)=>n+r.days_different,0);
+      const compared=quality.reduce((n,r)=>n+r.days_compared,0);
+      d.gap(`资金为新浪口径，金额未独立核实。所选区间 ${compared}/${count} 个交易日有新浪报价与独立日行情对照，其中 ${different} 日有差异，原因未确定；指数不使用新浪资金报价。`);
       if (flow.large_net.some(v=>v===null)) d.gap("资金流叠加缺少部分历史交易日的四档归档");
     }
     if (selected.has("mcap")) {

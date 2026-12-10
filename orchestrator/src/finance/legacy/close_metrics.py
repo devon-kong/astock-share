@@ -16,7 +16,7 @@ from stock_market.daily_breadth import API, SCOPE, official_anchors, prices, rep
 from stock_market.daily_structure import style_returns
 from stock_market.money_flow import BUCKETS, board_for, cents, close_amounts, industries
 from stock_market.national_breadth_source import full_day_suspensions
-from stock_market.sources import ROOT, atomic_bytes, get
+from stock_market.sources import ROOT, atomic_bytes, get, read_record
 
 DIRECTORY = ROOT / 'data/raw/review-close'
 FLOWS = 'https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_qsfx_lscjfb'
@@ -103,7 +103,7 @@ def history_sample(db, day):
     halt = report('RPT_CUSTOM_SUSPEND_DATA_INTERFACE', dict(columns='ALL', pageSize=100,
                   filter=f"""(MARKET="全部")(DATETIME='{day}')"""), 'national-breadth-suspensions')
     rows = prices(val, day)
-    suspended = full_day_suspensions(json.loads((ROOT/halt['path']).read_bytes()), day) if report_rows(halt, allow_empty=True) else set()
+    suspended = full_day_suspensions(json.loads(read_record(halt)), day) if report_rows(halt, allow_empty=True) else set()
     ipo = report('RPTA_APP_IPOAPPLY', dict(columns='ALL', filter=f"(LISTING_DATE='{day}')", pageSize=500), 'national-breadth-ipo')
     new = {r['SECUCODE'] for r in report_rows(ipo, allow_empty=True)}
     counts = Counter(SCOPE[code[-2:]] for code in rows)
@@ -146,7 +146,16 @@ def funds(db, day):
     path = DIRECTORY / (day+'-sina.json.gz')
     records = json.loads(gzip.decompress(path.read_bytes())) if path.exists() else {}
     sides_path = DIRECTORY / (day+'-sina-sides.json.gz')
-    sides = json.loads(gzip.decompress(sides_path.read_bytes())) if sides_path.exists() else {}
+    saved_sides = json.loads(gzip.decompress(sides_path.read_bytes())) if sides_path.exists() else {}
+    # Older cached bodies have no per-symbol timestamp or original reference.
+    # They cannot establish same-session single-side coverage.
+    sides = {}
+    for code, ref in saved_sides.items():
+        if 'fetched' not in ref:
+            continue
+        stamp = datetime.fromisoformat(ref['fetched']).astimezone(ZoneInfo('Asia/Shanghai'))
+        if stamp.date().isoformat() == day and stamp.hour >= 15:
+            sides[code] = ref
     active = {s for s,(_,_,traded) in stocks.items() if traded}
     history_size = max(3, (now.date()-date.fromisoformat(day)).days+2)
     for dest, saved, current in [(path,records,False),(sides_path,sides,True)]:
@@ -159,9 +168,13 @@ def funds(db, day):
             symbol = code[-2:].lower()+code[:6]
             if not current:
                 return code, dated_fund_row(symbol, day, min(history_size,500))
-            rows = sina_request(FLOWS.rsplit('.',1)[0]+'.ssi_ssfx_flzjtj', {'daima':symbol})
-            close_amounts(rows, records[code])
-            return code,rows
+            body, ref = get('Sina-moneyflow-close', FLOWS.rsplit('.',1)[0]+'.ssi_ssfx_flzjtj',
+                            {'daima':symbol}, refresh=True, pointer=False)
+            stamp = datetime.fromisoformat(ref.fetched).astimezone(ZoneInfo('Asia/Shanghai'))
+            if stamp.date().isoformat() != day or stamp.hour < 15:
+                raise ValueError('新浪单边不是同日盘后原件')
+            close_amounts(json.loads(body), records[code])
+            return code,vars(ref)
         try:
             with ThreadPoolExecutor(6) as pool:
                 for i,(code,row) in enumerate(pool.map(fetch,pending),1):
@@ -182,7 +195,7 @@ def funds(db, day):
     for code,row in records.items():
         if row['opendate']!=day:
             raise ValueError(f'{code} 新浪日期或收盘价无法核对')
-        amounts_by_side = close_amounts(sides[code],row) if code in sides else None
+        amounts_by_side = close_amounts(json.loads(read_record(sides[code])),row) if code in sides else None
         net = cents(row['netamount'])
         nets = [cents(row[f'r{i}_net']) for i in range(4)]
         amounts = [cents(row[f'r{i}']) for i in range(4)]
@@ -213,6 +226,7 @@ def funds(db, day):
                 metrics.pop(k+'_in_minor', None)
                 metrics.pop(k+'_out_minor', None)
         metrics['sides_complete'] = int(codes <= sides.keys())
+        metrics['same_day_sides'] = len(codes & sides.keys())
     with db:
         db.execute('''CREATE TABLE IF NOT EXISTS vra_stock_flow (
             trade_date TEXT, symbol TEXT, scope_id TEXT, board TEXT, industry TEXT,

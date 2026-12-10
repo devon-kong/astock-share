@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { spawn } from "node:child_process";
-import { repoRootFromHere, ServiceError, type ServiceContext } from "../../service.ts";
+import { serviceContext, ServiceError, type ServiceContext } from "../../service.ts";
 import { readSyncState, syncStore } from "./sync_lock.ts";
 
 export type Row = Record<string, SQLOutputValue>;
@@ -33,13 +33,12 @@ export function choice<T extends string>(v: string | undefined, values: readonly
   if (!values.includes(v as T)) throw new ServiceError("bad_request", `不支持的参数，允许值：${values.join("、")}`);
   return v as T;
 }
-export function legacyRoot(repoRoot = repoRootFromHere(), env = process.env): string {
-  return env.VRA_LEGACY_STOCK_ROOT?.trim() ? path.resolve(env.VRA_LEGACY_STOCK_ROOT.trim()) : path.resolve(repoRoot, "..");
-}
-export function legacyPaths(repoRoot?: string) {
-  const root = legacyRoot(repoRoot);
+export function legacyPaths(repoRoot?: string, ctx = serviceContext({repoRoot})) {
+  const root = path.resolve(process.env.VRA_MARKET_ROOT || path.join(ctx.dataRoot,"market"));
+  const python = path.isAbsolute(ctx.python) ? ctx.python : (ctx.python.includes(path.sep) ? path.resolve(ctx.repoRoot,ctx.python) :
+    (process.env.PATH ?? "").split(path.delimiter).map(dir => path.join(dir,ctx.python + (process.platform === "win32" && !ctx.python.endsWith(".exe") ? ".exe" : ""))).find(f => accessible(f,false,fs.constants.X_OK)) ?? ctx.python);
   const data = path.join(root, "data");
-  return { root, sqlite: path.join(data,"market.sqlite"), unlocks: path.join(data,"calendar-unlocks.json"), coverage: path.join(data,"event-source-coverage.json"), structure: path.join(data,"raw/daily-structure"), duckdb: path.join(data,"raw/breadth/ashare_pit.duckdb"), python: path.join(root,".venv/bin/python") };
+  return { root, sqlite: path.join(data,"market.sqlite"), unlocks: path.join(data,"calendar-unlocks.json"), coverage: path.join(data,"event-source-coverage.json"), structure: path.join(data,"raw/daily-structure"), duckdb: path.join(data,"raw/breadth/ashare_pit.duckdb"), python, codeRoot:ctx.repoRoot };
 }
 export function accessible(p: string, directory = false, mode = fs.constants.R_OK): boolean {
   try { fs.accessSync(p,mode); const st = fs.statSync(p); return directory ? st.isDirectory() : st.isFile(); } catch { return false; }
@@ -88,7 +87,7 @@ export class LegacyData {
   readonly ctx: ServiceContext;
   constructor(ctx: ServiceContext) {
     this.ctx = ctx;
-    this.paths = legacyPaths(ctx.repoRoot);
+    this.paths = legacyPaths(ctx.repoRoot,ctx);
     this.syncFile = syncStore(this.paths.sqlite);
     this.sqliteExists = accessible(this.paths.sqlite);
     this.pythonExists = accessible(this.paths.python, false, fs.constants.X_OK);
@@ -104,7 +103,7 @@ export class LegacyData {
     if (!this.unlocksExists) this.gap("缺少 data/calendar-unlocks.json");
     if (!accessible(this.paths.coverage)) this.gap("缺少 data/event-source-coverage.json");
     if (!accessible(this.paths.structure,true)) this.gap("缺少 data/raw/daily-structure/");
-    if (!this.pythonExists) this.gap("缺少可执行的旧版 .venv/bin/python");
+    if (!this.pythonExists) this.gap("项目 Python 不可执行");
   }
   gap(s: string) { if (!this.gaps.includes(s)) this.gaps.push(s); }
   close() { this.db?.close(); this.db = null; }

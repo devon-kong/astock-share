@@ -2,6 +2,7 @@ import { LegacyData, chinaDay, choice, dayParam, mean, num, pct, sum, text, yuan
 import { FLOW_TIERS, INDEX, LABEL, MARKETS, FLOW_REP, SCOPE, amount, connectData, connectDay, fundamentals, key, largeNet, marketFlows, marketParam, marketScopes, pearson, returnPct, sqliteQuotes, totalNet, type Market } from "./market.ts";
 import { connectEndpoint } from "./live.ts";
 import { stockNames } from "./stock_names.ts";
+import { flowQualityRange, flowQualityNote, flowRetryPending, hasFlowQuality } from "./flow_quality.ts";
 import type { ServiceContext } from "../../service.ts";
 
 const tierLabels=["超大单","大单","小单","散单"];
@@ -10,12 +11,15 @@ const stockMeasure=FLOW_TIERS.map(t=>`${t}_amount_minor`).join("+");
 const S_BIG="super_net_minor+large_net_minor";
 const venue=(market:Market)=>market === "ALL" ? null : SCOPE[market];
 // Published close supplements use exactly the same grouping fields as the original archive.
-const stockFields = "trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct";
+const stockFields = "trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor";
 function stockPeriod(d:LegacyData, from:string, to:string) {
   const exists=d.all("SELECT 1 FROM sqlite_schema WHERE name='vra_stock_flow' AND type='table'",[],"逐股补充归档").length>0;
-  const sql=`SELECT ${stockFields} FROM stock_money_flow_daily WHERE trade_date BETWEEN ? AND ?`;
+  // The legacy return_pct came from Sina's money-flow quote, not independent
+  // day quotes. Keep historical money, but don't present that field as a close.
+  const rate=hasFlowQuality(d) ? `CASE WHEN EXISTS (SELECT 1 FROM sina_flow_quality q WHERE q.trade_date=a.trade_date AND q.scope_id=a.scope_id) THEN a.return_pct END` : "NULL";
+  const sql=`SELECT ${stockFields},${rate} return_pct FROM stock_money_flow_daily a WHERE trade_date BETWEEN ? AND ?`;
   if (!exists) return {sql,args:[from,to]};
-  return {sql:sql+` UNION ALL SELECT ${stockFields} FROM vra_stock_flow s WHERE trade_date BETWEEN ? AND ?
+  return {sql:sql+` UNION ALL SELECT ${stockFields},return_pct FROM vra_stock_flow s WHERE trade_date BETWEEN ? AND ?
     AND NOT EXISTS (SELECT 1 FROM stock_money_flow_daily a WHERE a.trade_date=s.trade_date)`,args:[from,to,from,to]};
 }
 function sectors(d:LegacyData,dates:string[],market:Market,industry:string|undefined,base:number|null) {
@@ -119,10 +123,18 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
       if(north.length) live_supplement_note+=" 同花顺分钟净买入不等同于官方收盘披露，未替代北向字段。";
     }
     const connect=dates.map(dt=>connectDay(dt===day ? latest_rows : load(dt)));
-    const tiersRows=FLOW_TIERS.map((tier,i)=>({tier,label:tierLabels[i]!,net:yuan(current?.[`${tier}_net_minor`]),inflow:yuan(current?.[`${tier}_in_minor`]),outflow:yuan(current?.[`${tier}_out_minor`]),amount:yuan(current?.[`${tier}_amount_minor`])}));
-    const gross_coverage_note=tiersRows.some(r=>r.inflow===null || r.outflow===null) ? "四档总流入/流出仅在完整覆盖时展示；净额不能反推出总流入或总流出。" : "新浪四档主动买卖；总流入、总流出仅在完整覆盖时展示。";
+    const byQuality=flowQualityRange(d,from,date,SCOPE[market]);
+    const flow_quality=byQuality.get(date) ?? null;
+    const completeSides=(dt:string, quality=byQuality.get(dt))=>
+      quality ? num(quality.traded_count)!>0 && quality.same_day_sides===quality.traded_count :
+        fund(dt,market)?.supplemental===1 && fund(dt,market)?.sides_complete===1 &&
+          fund(dt,market)?.same_day_sides===fund(dt,market)?.traded_count && num(fund(dt,market)?.same_day_sides)!>0;
+    const showSides=completeSides(date);
+    const tiersRows=FLOW_TIERS.map((tier,i)=>({tier,label:tierLabels[i]!,net:yuan(current?.[`${tier}_net_minor`]),inflow:showSides ? yuan(current?.[`${tier}_in_minor`]) : null,outflow:showSides ? yuan(current?.[`${tier}_out_minor`]) : null,amount:yuan(current?.[`${tier}_amount_minor`])}));
+    const gross_coverage_note=tiersRows.some(r=>r.inflow===null || r.outflow===null) ? "单边仅在新浪同日盘后原件覆盖完整时展示；不以总额或净额倒推。" : "新浪同日盘后主动买卖口径，金额未独立核实。";
     const historical=days.slice(Math.max(0,at-119),at+1);
-    const measure=(dt:string)=>signal === "margin_buy" ? margin(dt,market,"buy_minor") : signal === "gross_in" ? yuan(fund(dt,market)?.gross_in_minor) : largeNet(fund(dt,market));
+    const measure=(dt:string)=>signal === "margin_buy" ? margin(dt,market,"buy_minor") : signal === "gross_in" ?
+      (completeSides(dt) ? sum(FLOW_TIERS.map(t=>yuan(fund(dt,market)?.[`${t}_in_minor`]))) : null) : largeNet(fund(dt,market));
     const observations=(code:typeof codes[number])=>historical.flatMap(dt=>{
       const target=horizon === "same_day" ? dt : days[days.indexOf(dt)+1];
       if (!target || target>date) return [];
@@ -150,8 +162,12 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
       detailSources.flatMap(()=>dateArgs),"逐股明细归档日")[0]?.day);
     const lastNet = [...funds.values()].filter(row => row.scope_id === SCOPE[market] && largeNet(row)!==null).map(row => String(row.trade_date)).sort().at(-1);
     const latest_flow_date = [latest_detail_date,lastNet].filter((dt): dt is string => !!dt).sort().at(-1) ?? null;
-    if (current?.supplemental) d.gap(`当日净额取自新浪逐股日表，${current.price_differences} 只新浪报价与行情收盘价不同。`);
-    return {meta:d.meta(requested,day,days),market,latest_flow_date,latest_detail_date,calendar_nav:nav,plain_summary:{headline,bullets,caliber_note:"大单为新浪超大单与大单之和；相关系数为历史配对统计，不代表因果或投资建议。"},
+    const source_note=current ? flowQualityNote(flow_quality ?? undefined,current) : null;
+    if (source_note) d.gap(source_note);
+    if (flowRetryPending(d,date)) d.gap('该日新浪资金仍待重试；如显示数值，为上次已归档版本或已对账的净额，缺失的单边不会补算。');
+    if (dates.slice(-5).some(dt=>!fund(dt,market)?.supplemental && !byQuality.has(dt)))
+      d.gap('近五日若缺独立逐股日行情，板块涨跌幅及超额收益留空；不使用新浪资金表的报价计算。');
+    return {meta:d.meta(requested,day,days),flow_quality,market,latest_flow_date,latest_detail_date,calendar_nav:nav,plain_summary:{headline,bullets,source_note,caliber_note:"大单为新浪超大单与大单之和；相关系数为历史配对统计，不代表因果或投资建议。"},
       kpis:{large_net:large,total_net:total,margin_net:chosen.margin_net,margin_date:chosen.margin_date,index_name:INDEX[FLOW_REP[market]].name,index_pct:ret(date,market),streak_days,large_ratio_pct:pct(large,turnover)},
       trend_20d,tiers:{rows:tiersRows,gross_coverage_note},markets:mkt,connect_trend:{dates,north_turnover:connect.map(r=>r.north_turnover),north_net:connect.map(r=>r.north_net),south_turnover:connect.map(r=>r.south_turnover),south_net:connect.map(r=>r.south_net),latest_rows,live_supplement_note},...details,
       correlation:{signal,horizon,benchmarks,scatter_benchmark,points:observations(scatter_benchmark.code)}};

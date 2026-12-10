@@ -20,19 +20,20 @@ import type { AssistantTool, ToolCite, ToolReceipt } from "./assistant_bridge.ts
 import { FETCH_ENV_KEYS, RUN_ID_RE, stages as packStages, fetchEnv } from "./config.ts";
 import { researchFailure } from "./research_failure.ts";
 import { runAlerts, InsufficientRunsError, type AlertDiff } from "./alerts.ts";
-import { NOFOLLOW_FLAG, nowIso, readJson, readJsonIfExists } from "./fsutil.ts";
+import { NOFOLLOW_FLAG, atomicWrite, nowIso, readJson, readJsonIfExists } from "./fsutil.ts";
 import { ChatError, REPLY_TRUNCATED, applyGate, chatSend as chatSendCore, llmProbe as llmProbeCore, parseHeadlineTranslationReply, prepareHeadlineTranslation, translateHeadlines as translateHeadlinesCore, type ChatTurnResult, type HeadlineTranslationResult, type LlmProbeResult } from "./chat.ts";
 import { DirectTransportError, chatCompletion } from "./engines/direct_transport.ts";
 import { REQUEST_LLM_META_VAR, RUNTIME_KEY_VAR, assertExecutionMode, defaultLlm, requestLlmMeta, resolveDirectProvider, resolveRuntimeProvider, resolveSelectedRuntime, runtimeSourceFingerprint, RuntimeProviderError, templateMatrix, type LlmOverride, type DefaultSourceOptions } from "./runtime_provider.ts";
 import { DebateError, MAX_DEBATE_MESSAGE, DEBATE_TURN_TIMEOUT_MS, advanceDebate, startDebate, type DebateState } from "./debate.ts";
 import { IngestError, MAX_TOTAL_BYTES, ingestFiles as ingestFilesCore, type IngestFileInput, type IngestResult } from "./ingest.ts";
-import { LedgerError, checkRecord as checkLedgerRecord, insertRecords as insertLedgerRecords, kinds as ledgerKindDefs, labels as ledgerLabelDefs, listRecordsChecked, listRecords as listRecordsOf, removeRecord as removeLedgerRecord, replaceRecords as replaceLedgerRecords, upsertRecord as upsertLedgerRecord, type LedgerIssue, type LedgerRecord } from "./ledger.ts";
+import { LedgerError, insertOnce, checkRecord as checkLedgerRecord, insertRecords as insertLedgerRecords, kinds as ledgerKindDefs, labels as ledgerLabelDefs, listRecordsChecked, listRecords as listRecordsOf, removeRecord as removeLedgerRecord, replaceRecords as replaceLedgerRecords, upsertRecord as upsertLedgerRecord, type LedgerIssue, type LedgerRecord } from "./ledger.ts";
 import { recallKnowledge, type KnowledgeRecall } from "./knowledge.ts";
 import { loadProductConfig } from "./productConfig.ts";
 import { apiCapabilityOf, apiVerificationOf, loadProviderProfile, withOutputSchema } from "./providers.ts";
 import { REGISTRY_REL, buildStagePlan, fetchArgv, loadRegistry, type EndpointDef } from "./registry.ts";
 import { productVersion } from "./version.ts";
 import { DEFAULT_CONSISTENCY, readSnapshot, snapshotKey, snapshotUsable, writeSnapshot, type Consistency } from "./snapshot.ts";
+import { replayMcpEnvelope, storeMcpEnvelope, type McpEnvelopeRef } from "./mcp_envelope_store.ts";
 import { currentPlugin } from "./plugin.ts";
 import { ReportLibraryError, addReport, listReports as listStoredReports, removeReport, reportCitationErrors, reportCitations, reportContextAsync, reportFile, reportRecallPlan, reportText, type ReportRecord } from "./report_library.ts";
 import { GuidedToolError, guidedToolTurn as guidedToolTurnCore, type GuidedToolReply } from "./guided_tool.ts";
@@ -163,7 +164,7 @@ export function researchEnv(env: NodeJS.ProcessEnv = process.env): Record<string
   const out: Record<string, string> = {};
   for (const k of FETCH_ENV_KEYS) if (env[k] !== undefined) out[k] = env[k] as string;
   const requestScoped = new Set(["VRA_TASK_OBJECTIVE", "VRA_TASK_REPORT_IDS", "VRA_TASK_REPORT_REVISIONS", "VRA_RESEARCH_CONTROL_TOKEN",
-    REQUEST_LLM_META_VAR, RUNTIME_KEY_VAR]);
+    "VRA_MCP_RAW_OUT", "VRA_MCP_ENVELOPE_OUT", REQUEST_LLM_META_VAR, RUNTIME_KEY_VAR]);
   for (const [k, v] of Object.entries(env)) if (k.startsWith("VRA_") && !requestScoped.has(k) && v !== undefined) out[k] = v;
   return out;
 }
@@ -247,6 +248,7 @@ export interface FetchResult {
   /** 这份数据是什么时候取到的。**界面必须显示它** —— 拿旧数据不说是旧的等于骗人 */
   fetched_at: string;
 }
+type StoredFetchResult = Omit<FetchResult,"envelope"> & { envelope: FetchResult["envelope"] | McpEnvelopeRef };
 
 /**
  * 取数。**默认读上次的快照,不重新取** —— 页面打开一次就把依赖的端点全跑一遍,
@@ -284,14 +286,26 @@ export async function fetchEndpoint(
   }
   const args = assertArgs(ep, req.args);
   // 快照键在**参数校验之后**算:用校验过的 args,免得同一份查询因为写法不同算出两把键
-  const snapKey = snapshotKey(ep.id, symbol, args);
+  const legacyKey = snapshotKey(ep.id, symbol, args);
+  const snapKey = session === "default" ? legacyKey : `${legacyKey}-${crypto.createHash("sha256").update(session).digest("hex").slice(0,24)}`;
+  const outDir = safePath(ctx, "mcp", session);
+  const localDir = rel(ctx, outDir);
   const consistency: Consistency = req.consistency ?? (req.refresh ? { mode: "fresh" } : DEFAULT_CONSISTENCY);
   // 端点自己声明的缓存上限(秒)。**调用方放宽不了** —— 它是数据本身的性质:
   // 产出里含"按此刻算出来"的字段时,缓存住就会被永久冻结(上午算的状态晚上还在读)。
   const epMaxAge = typeof ep.cache_max_age_sec === "number" ? ep.cache_max_age_sec * 1000 : null;
-  const hit = readSnapshot<FetchResult>(ctx.dataRoot, snapKey);
-  if (snapshotUsable(hit, consistency, epMaxAge)) {
-    return { ...(hit as NonNullable<typeof hit>).payload, cached: true, fetched_at: (hit as NonNullable<typeof hit>).fetched_at };
+  if (consistency.mode !== "fresh") {
+    const scoped = readSnapshot<StoredFetchResult>(ctx.dataRoot, snapKey);
+    const prior = scoped ?? (snapKey === legacyKey ? null : readSnapshot<StoredFetchResult>(ctx.dataRoot, legacyKey));
+    // Older snapshots were global. Accept them offline only in their originating session.
+    const legacyOwner = prior?.payload?.out_dir;
+    if (prior && (legacyOwner === localDir || legacyOwner === outDir ||
+      (session === "default" && (legacyOwner === undefined || legacyOwner === ""))) && snapshotUsable(prior, consistency, epMaxAge)) {
+      try {
+        const envelope = replayMcpEnvelope(outDir, prior.payload.envelope);
+        return { ...prior.payload, envelope, cached: true, fetched_at: prior.fetched_at };
+      } catch { /* A missing/corrupt content reference is not a usable snapshot. */ }
+    }
   }
   if (consistency.mode === "cache_only") {
     throw new ServiceError("no_snapshot", `端点 ${ep.id} 没有可用快照,而本次要求只读缓存(不联网)`);
@@ -304,7 +318,7 @@ export async function fetchEndpoint(
   if (flying) return subscribeFlight(flying, req.signal);
   const controller = new AbortController();
   const run = (async (): Promise<FetchResult> => {
-    const outDir = safePath(ctx, "mcp", session);
+    const call = safePath(ctx, "mcp", session, "calls", `${crypto.randomUUID()}.json`);
     fs.mkdirSync(safePath(ctx, "mcp", session, "fetch"), { recursive: true });
     fs.mkdirSync(safePath(ctx, "mcp", session, "raw"), { recursive: true });
     safePath(ctx, "mcp", session, "fetch");  // 创建后再查一次(防 mkdir 途中被替换成链接)
@@ -315,7 +329,7 @@ export async function fetchEndpoint(
       argv.push("--args", JSON.stringify(args));
     }
     // 取数进程:最小环境 + 该端点声明的 auth_env(只此一个;垂类声明过的另认设置页保存的)+ 用户显式的 TLS 降级开关
-    const extra: Record<string, string> = {};
+    const extra: Record<string, string> = { VRA_MCP_RAW_OUT: outDir, VRA_MCP_ENVELOPE_OUT: outDir };
     const authValue = ep.auth_env ? authEnvValue(ep.auth_env, ctx.dataRoot) : undefined;
     if (ep.auth_env && authValue) extra[ep.auth_env] = authValue;
     if (process.env.VRA_ALLOW_INSECURE_TLS) extra.VRA_ALLOW_INSECURE_TLS = process.env.VRA_ALLOW_INSECURE_TLS;
@@ -324,20 +338,31 @@ export async function fetchEndpoint(
     // 🔴 **必须是异步 spawn,不能用 spawnSync** —— spawnSync 会阻塞整个 Node 事件循环,
     //    HTTP 服务在取数期间连别的请求都收不下:实测 3 个并发请求墙钟 ≈ 串行合计,
     //    某个自报 132ms 的请求实际等了 1.83s(全在排队)。看板一屏要打五六个端点,这是致命的。
-    //    并发安全性已核实:取数器把信封原子写到 fetch/<script>.json,raw 文件名带时间戳+pid+随机,
-    //    且调用方拿的是 stdout 不是文件 —— 同端点并发不会互相污染。
+    // stdout belongs to this call; the raw aliases are unique per capture. Never
+    // reconstruct a call from the latest-per-script file (a different call may win).
     const p = await runFetchProcess(ctx.python, argv, { cwd: ctx.repoRoot, env: fetchEnv(extra), timeout, signal: controller.signal });
     const dur = Date.now() - t0;
     let envelope: Record<string, unknown>;
-    try { envelope = JSON.parse(p.stdout) as Record<string, unknown>; }
-    catch { throw new ServiceError("bad_envelope", `取数器未输出合法 JSON(退出码 ${p.status}):${redact(p.stderr || "", 200)}`); }
-    const result: FetchResult = { envelope, exit_code: p.status, out_dir: rel(ctx, outDir), duration_ms: dur, stderr_tail: redact(p.stderr || "", 300), cached: false, fetched_at: nowIso() };
-    // 🔴 只有"真取到了"才写快照。判据取信封自己的 status 与证据条数 ——
-    //    `failed` 或一条证据都没有,就是这次没取到,别让它变成用户下次打开看到的东西。
-    const snap = writeSnapshot(ctx.dataRoot, snapKey, { endpoint: ep.id, symbol }, result, (r) => {
-      const env = r.envelope as { status?: unknown; evidence?: unknown };
-      return r.exit_code === 0 && env.status !== "failed" && Array.isArray(env.evidence) && env.evidence.length > 0;
-    });
+    try {
+      envelope = JSON.parse(p.stdout) as Record<string, unknown>;
+      if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) throw new Error("Expected an envelope object");
+    }
+    catch {
+      atomicWrite(call, JSON.stringify({ endpoint: ep.id, symbol, args, started_at: new Date(t0).toISOString(), exit_code:p.status, duration_ms:dur, error:"bad_envelope" }));
+      throw new ServiceError("bad_envelope", `取数器未输出合法 JSON(退出码 ${p.status}):${redact(p.stderr || "", 200)}`);
+    }
+    const result: FetchResult = { envelope, exit_code: p.status, out_dir: localDir, duration_ms: dur, stderr_tail: redact(p.stderr || "", 300), cached: false, fetched_at: nowIso() };
+    // A single content object per distinct payload. Per-call timestamps and raw
+    // aliases remain exact, but calls, latest fetch, and snapshots store only refs.
+    const ref = storeMcpEnvelope(safePath(ctx,"mcp",session),envelope);
+    const stored = { ...result, envelope: ref };
+    atomicWrite(call, JSON.stringify({ endpoint: ep.id, symbol, args, started_at: new Date(t0).toISOString(), ...stored }));
+    if (typeof envelope.script === "string" && /^[A-Za-z0-9_.-]+$/.test(envelope.script)) {
+      atomicWrite(safePath(ctx,"mcp",session,"fetch",`${envelope.script}.json`), JSON.stringify(ref));
+    }
+    // Failed/empty calls are replayable but never replace the last useful snapshot.
+    const snap = writeSnapshot(ctx.dataRoot, snapKey, { endpoint: ep.id, symbol }, stored, () =>
+      p.status === 0 && envelope.status !== "failed" && Array.isArray(envelope.evidence) && envelope.evidence.length > 0);
     return snap ? { ...result, fetched_at: snap.fetched_at } : result;
   })();
   const flight: FetchFlight = { promise: run, controller, subscribers: 0, remove: () => {
@@ -1438,14 +1463,14 @@ export function assistantLedgerSnapshot(ctx: ServiceContext): ReturnType<typeof 
   return { records: keep(snap.records), issues: keep(snap.issues), withheld };
 }
 
-export function ledgerSnapshot(ctx: ServiceContext): {
+export function ledgerSnapshot(ctx: ServiceContext, kinds = Object.keys(ledgerKindDefs())): {
   records: Record<string, LedgerRecord[]>;
   issues: Record<string, LedgerIssue[]>;
 } {
   try {
     const records: Record<string, LedgerRecord[]> = Object.create(null);
     const issues: Record<string, LedgerIssue[]> = Object.create(null);
-    for (const k of Object.keys(ledgerKindDefs())) {
+    for (const k of kinds) {
       ledgerGuard(ctx, k); // 每个种类都过第二道 safePath(与单查同口径)
       const r = listRecordsChecked(ctx.dataRoot, k);
       records[k] = r.records;
@@ -1453,6 +1478,13 @@ export function ledgerSnapshot(ctx: ServiceContext): {
     }
     return { records, issues };
   } catch (e) { asServiceError(e); }
+}
+
+export function ledgerInsertOnce(ctx: ServiceContext, kind: string, key: string, fields: Record<string,unknown>, validate: (rows:LedgerRecord[], next:LedgerRecord)=>void) {
+  const k = ledgerGuard(ctx, kind);
+  const { record, inserted } = insertOnce(ctx.dataRoot, k, key, fields, validate);
+  if (inserted) auditQuietly(ctx, [ledgerSeal(k, record)]);
+  return { id:record.id, created_at:record.created_at };
 }
 
 export function ledgerUpsert(ctx: ServiceContext, req: { kind: string; record: Record<string, unknown> }): LedgerRecord {

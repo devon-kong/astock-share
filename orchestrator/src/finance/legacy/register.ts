@@ -1,3 +1,4 @@
+import '../local_ops.ts';
 import { registerView } from "../../views.ts";
 import { marketSyncAct, marketSyncView } from "./sync.ts";
 import { dailyReview } from "./review.ts";

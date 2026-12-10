@@ -10,7 +10,8 @@ import { productVersion } from "./version.ts";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { ServiceError, fetchEndpoint, getEvidence, getReport, knowledgeRecall, listEndpoints, listRuns, redact, researchStatus, serviceContext, startResearch, type ServiceContext } from "./service.ts";
+import { catalogInput, fetchInput, publicFetch } from './endpoint_contract.ts';
+import { ServiceError, getEvidence, getReport, knowledgeRecall, listEndpoints, listRuns, redact, researchStatus, serviceContext, startResearch, type ServiceContext } from "./service.ts";
 
 
 // **composition root**:插件在入口注册,Core 模块一律不 import 它
@@ -119,7 +120,7 @@ export function buildServer(ctx: ServiceContext): McpServer {
   const scope = currentPlugin().mcpGuide?.researchScope;
   server.registerTool("list_endpoints", { title: "列出数据端点", description: "按层 / 市场 / 关键词列出 datasources/registry.json 里的端点(id / 标题 / 市场 / 源 / 合规级 / symbol_kind / 阶段 / 是否需要环境变量)。",
     annotations: READ_LOCAL,
-    inputSchema: { layer: z.string().optional(), market: z.string().optional(), q: z.string().optional(), enabled_only: z.boolean().optional() } },
+    inputSchema: catalogInput.shape },
     (a) => wrap(() => listEndpoints(ctx, a)));
   server.registerTool("fetch_endpoint", { title: "取数", description: "按端点 id 取数(由取数器子进程执行,原始响应落 .local/mcp/<session>/raw/),返回契约信封:status / evidence(每条带单位 · 币种 · 期间 · 来源 · raw_ref)/ extra / errors。不做任何计算。",
     // 🔴 一致性必须暴露给调用方。原来没有这个参数 ⇒ MCP **永远只能拿到旧快照**:
@@ -128,14 +129,8 @@ export function buildServer(ctx: ServiceContext): McpServer {
     //    要省钱 / 要离线时自己选 prefer_cache 或 cache_only。
     // 只读:不改用户的研究、台账和设置;原始响应缓存到本机快照目录不算改动用户数据。要联网 ⇒ openWorldHint
     annotations: { readOnlyHint: true, openWorldHint: true },
-    inputSchema: {
-      endpoint: z.string(), symbol: z.string().optional(), args: z.record(z.string(), z.unknown()).optional(), session: z.string().optional(),
-      consistency: z.enum(["fresh", "prefer_cache", "cache_only"]).optional().describe("fresh=必须真取(默认);prefer_cache=有快照就用;cache_only=只读快照,绝不联网"),
-    } },
-    (a) => wrapAsync(() => {
-      const { consistency, ...rest } = a as typeof a & { consistency?: "fresh" | "prefer_cache" | "cache_only" };
-      return fetchEndpoint(ctx, { ...rest, consistency: { mode: consistency ?? "fresh" } });
-    }));
+    inputSchema: fetchInput.shape },
+    (a) => wrapAsync(() => publicFetch(ctx, a)));
   // engine 留在 schema 里只为让旧调用方**收到明确拒绝**:从 schema 删掉的话,SDK 会先把它剥掉再静默用后台默认模型启动
   // 🔴 不是只读:会起后台进程、调用用户的 AI 额度 ⇒ 按有副作用标 destructiveHint(偏保守;用过的 run_id 服务端一律拒绝,不会覆盖旧运行)
   server.registerTool("start_research", { title: "启动研究运行", description: "后台拉起六阶段研究(编排器执行取数 → 模型解释 → validator → gate),立即返回 run_id;用 research_status 轮询。模型用这台机器的后台默认 AI 来源(数据根 config.json 的 provider.profile 或环境变量 VRA_PROVIDER),没有配置会报错;no_agent=true 只跑取数与校验。" + (scope ? `${scope}。` : ""),

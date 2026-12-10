@@ -1,6 +1,4 @@
-import path from "node:path";
-import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { readMarketArchive } from "./archive.ts";
 import { LegacyData, cached, change, choice, num, obj, pct, sum, text, yuan, type Row } from "./db.ts";
 
 export const MARKETS = ["ALL","SSE","SZSE","BSE"] as const;
@@ -45,12 +43,8 @@ function archivedQuotes(d: LegacyData, relative: string, sha: string) {
   return cached(`quote:${d.paths.root}:${relative}:${sha}`,() => {
     const out = new Map<string, Omit<Quote,"date"|"prev_close">>();
     try {
-      const file = fs.realpathSync(path.resolve(d.paths.root,relative));
-      const base = fs.realpathSync(path.join(d.paths.root,"data")) + path.sep;
-      if (!file.startsWith(base)) return out;
-      if (fs.statSync(file).size > 15_000_000) return out;
-      const raw = fs.readFileSync(file);
-      if (createHash("sha256").update(raw).digest("hex") !== sha) return out;
+      const raw = readMarketArchive(d.paths.root,relative,sha,15_000_000);
+      if (!raw) return out;
       const payload = obj(JSON.parse(raw.toString("utf8"))), a = obj(payload.data);
       const entries = Array.isArray(a.picupdata) ? a.picupdata : a.data;
       const columns = Array.isArray(a.item) ? a.item : [];

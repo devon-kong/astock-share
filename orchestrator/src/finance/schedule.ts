@@ -116,16 +116,16 @@ export function closeDigestMessage(page: PageResult, indices: unknown, day: stri
     lines.push(`最高连板 ${top} 板(${who.slice(0, 3).join("、")}${who.length > 3 ? ` 等 ${who.length} 只` : ""})`);
   } else if (!pool) lines.push("涨停梯队:没取到");
 
-  const flow = usable("board_flow");
+  const flow = reviewDay === day ? usable("board_flow") : undefined;
   // 东财不通时页面会换新浪(字段 board_net_sina):口径是流入 − 流出,不叫「主力」,标题要说清(第四轮审计 B1)
   const sina = rowsOf(flow).some((r) => r.f.board_net_sina);
   const boards = rowsOf(flow).flatMap((r) => {
-    const n = numOf((sina ? r.f.board_net_sina : r.f.board_main_net_today)?.value);
-    return n === null ? [] : [{ n, name: r.note.replace(/\s*排名.*$/, "").trim() || r.key }];
+    const field = sina ? r.f.board_net_sina : r.f.board_main_net_today;
+    const n = numOf(field?.value);
+    return n === null || field?.period !== reviewDay ? [] : [{ n, name: r.note.replace(/\s*排名.*$/, "").trim() || r.key }];
   }).sort((a, b) => b.n - a.n);
   if (boards.length) {
-    // 这个源只给当日:复盘日不是今天时,说明资金流是今天的
-    const tag = (reviewDay && reviewDay !== day ? "(今天的)" : "") + (sina ? "(新浪口径)" : "");
+    const tag = sina ? "(新浪板块估算，金额未独立核实)" : "(东财板块估算，金额未独立核实)";
     const word = sina ? "板块净" : "主力净";
     const ins = boards.filter((x) => x.n > 0).slice(0, 3), outs = boards.filter((x) => x.n < 0).slice(-3).reverse();
     if (ins.length) lines.push(`${word}流入前三${tag} ${ins.map((x) => `${x.name} ${yi(x.n)}`).join("、")}`);

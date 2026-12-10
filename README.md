@@ -25,6 +25,7 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#从旧版v1x升级">从旧版升级</a> ·
   <a href="#安全与隐私">隐私</a> ·
+  <a href="docs/local-agent.md">本机市场库与个人 Agent</a> ·
   <a href="#开发与测试">开发</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>

@@ -162,7 +162,7 @@ interface State {
   pushed: Record<string, string>;
 }
 
-export interface InboxItem { id: string; at: string; job: string; job_label: string; title: string; lines: string[]; link?: string; read: boolean; kind: "message" | "notice" }
+export interface InboxItem { id: string; at: string; available_at?: string; job: string; job_label: string; title: string; lines: string[]; link?: string; read: boolean; kind: "message" | "notice" }
 
 const INBOX_MAX = 300;
 const DEFAULT_SETTINGS: Settings = {
@@ -193,7 +193,7 @@ const corrupt = (name: string): never => {
 };
 
 /** 读 notify 下的 JSON。不存在 = null;存在却读不出 / 解析不了 → 报错(不打开符号链接) */
-function readNotifyJson(dataRoot: string, name: "settings" | "state" | "inbox"): unknown {
+function readNotifyJson(dataRoot: string, name: "settings" | "state" | "inbox", stamp?: (ms:number)=>void): unknown {
   const file = fileOf(dataRoot, name);
   let fd: number;
   try { fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW_FLAG); } catch (e) {
@@ -201,7 +201,9 @@ function readNotifyJson(dataRoot: string, name: "settings" | "state" | "inbox"):
     return corrupt(name);
   }
   try {
-    if (!fs.fstatSync(fd).isFile()) return corrupt(name);
+    const stat=fs.fstatSync(fd);
+    if (!stat.isFile()) return corrupt(name);
+    stamp?.(stat.mtimeMs);
     const parsed: unknown = JSON.parse(fs.readFileSync(fd, "utf8"));
     // 文件里写着 null 不等于「没有文件」:当成没有,下一次保存就用默认值把它覆盖了(审计第二轮 A4)
     return parsed === null ? corrupt(name) : parsed;
@@ -274,14 +276,27 @@ function loadState(dataRoot: string): State {
   };
 }
 
-function loadInbox(dataRoot: string): InboxItem[] {
-  const raw = readNotifyJson(dataRoot, "inbox");
+function loadInbox(dataRoot: string, stamp?: (ms:number)=>void): InboxItem[] {
+  const raw = readNotifyJson(dataRoot, "inbox", stamp);
   if (raw === null) return [];
   const items = isObj(raw) && Array.isArray(raw.items) ? raw.items : corrupt("inbox");
   // 某一条结构坏了(比如 lines 被写成字符串,正文其实还在)也按损坏报错,不悄悄滤掉 ——
   // 滤掉之后「全部标已读」一写回,这条就永久没了(审计第二轮 A4)
   if (!items.every((x) => isObj(x) && typeof x.id === "string" && typeof x.title === "string" && Array.isArray(x.lines))) return corrupt("inbox");
   return items as InboxItem[];
+}
+
+/** Select one known producer's message, never return the rest of the inbox. Old items
+ * only have job start time: the file's mtime can prove visibility, not an earlier start. */
+export function visibleJobMessage(root:string, expected:{job:string;title:string;link:string}, start:number, end:number, accepts:(lines:string[])=>boolean=()=>true) {
+  let modified=NaN;
+  const matches=loadInbox(root,ms=>{modified=ms;}).flatMap(m=>{
+    if(m.kind!=='message'||m.job!==expected.job||m.title!==expected.title||m.link!==expected.link||!m.lines.every(x=>typeof x==='string')) return [];
+    const at=Date.parse(m.at), visible=m.available_at===undefined?modified:Date.parse(m.available_at);
+    if(!(at>=start && visible>=at && visible<=end) || !accepts(m.lines)) return [];
+    return [{job:m.job,title:m.title,lines:m.lines,at:m.at,available_at:new Date(visible).toISOString()}];
+  });
+  return matches.sort((a,b)=>b.available_at.localeCompare(a.available_at))[0]??null;
 }
 
 /** 同一进程内的读改写一律排队,避免收件箱「标已读」和任务写入互相覆盖 */
@@ -304,7 +319,9 @@ function mutateState(dataRoot: string, fn: (s: State) => void): Promise<State> {
 function addInbox(dataRoot: string, items: InboxItem[]): Promise<void> {
   if (!items.length) return Promise.resolve();
   return serial(() => {
-    const all = [...items, ...loadInbox(dataRoot)].slice(0, INBOX_MAX);
+    const previous = loadInbox(dataRoot);
+    const available_at = new Date().toISOString();
+    const all = [...items.map(item=>({...item,available_at})), ...previous].slice(0, INBOX_MAX);
     writeJson(fileOf(dataRoot, "inbox"), { version: 1, items: all });
   });
 }

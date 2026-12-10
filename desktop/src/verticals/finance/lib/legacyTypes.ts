@@ -397,6 +397,7 @@ export interface MoneyFlowResponse {
   plain_summary: {
     headline: string;
     bullets: string[];
+    source_note?: string | null;
     caliber_note: string;
   };
   kpis: {

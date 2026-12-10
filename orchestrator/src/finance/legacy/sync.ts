@@ -51,16 +51,20 @@ export function marketSyncStatus(ctx: ServiceContext, includeCoverage = true) {
 // Reuse the verified legacy writers but limit writes to missing/recent sessions; the `full` CLI traverses the whole archive.
 const marketClose = readFileSync(new URL("./market_close.py", import.meta.url), "utf8");
 const closeMetrics = readFileSync(new URL("./close_metrics.py", import.meta.url), "utf8");
-function withCloseFallback(primary: string, kind: "structure" | "funds") {
+function withCloseFallback(primary: string) {
   return `import sys
 try:
     exec(${JSON.stringify(primary)})
 except Exception as primary_error:
     helpers = {"__name__": "close_metrics"}
     exec(${JSON.stringify(closeMetrics)}, helpers)
-    ${kind === "funds" ? 'helpers["collect_fund_range"](*sys.argv[1:3])' : 'helpers["collect"]("structure", sys.argv[-1])'}
-    ${kind === "funds" ? 'print("新浪逐股、板块及行业资金已归档")' : 'raise RuntimeError("当日市场汇总已补齐，完整行业归档仍有缺口") from primary_error'}`;
+    helpers["collect"]("structure", sys.argv[-1])
+    raise RuntimeError("当日市场汇总已补齐，完整行业归档仍有缺口") from primary_error`;
 }
+const stockFlow = `import sys
+from stock_market.money_flow import ROOT,connect_db,refresh
+with connect_db(ROOT/'data/market.sqlite') as db:
+    refresh(db,*sys.argv[1:3],rolling=len(sys.argv)==3,force=len(sys.argv)>3)`;
 const financeCode = `
 import sys
 from stock_market.money_flow import financing,connect_db,ROOT
@@ -80,9 +84,8 @@ function taskPlan(scope: SyncScope, closeDay: string, latest: string | null, asO
   const close = [
     cmd("market_prices","指数、成交额和市值",["-c",marketClose,closeDay,start],8),
     cmd("daily_breadth","三所市场宽度",["-m","stock_market.daily_breadth",closeDay,"--apply"],5),
-    cmd("daily_structure","市场结构与风格",["-c",withCloseFallback("import runpy; runpy.run_module('stock_market.daily_structure', run_name='__main__')","structure"),closeDay],5),
-    // The CLI always invokes financing; use its public helpers for a close-only run.
-    cmd("stock_flow","新浪四档和行业资金",["-c",withCloseFallback(`import sys\nfrom datetime import datetime\nfrom zoneinfo import ZoneInfo\nfrom stock_market.money_flow import ROOT,connect_db,capture,ingest\nstart,end=sys.argv[1:3]\nwith connect_db(ROOT/'data/market.sqlite') as db:\n    now=datetime.now(ZoneInfo('Asia/Shanghai'))\n    if now.date().isoformat()==end and now.hour>=15:\n        capture(db,start,end)\n    ingest(db,start,end)\nprint('四档资金与行业归档完成',end)`,"funds"),since(flowLatest),closeDay],9),
+    cmd("daily_structure","市场结构与风格",["-c",withCloseFallback("import runpy; runpy.run_module('stock_market.daily_structure', run_name='__main__')"),closeDay],5),
+    cmd("stock_flow","新浪四档和行业资金",["-c",stockFlow,since(flowLatest),closeDay],12),
   ];
   const disclosure = [
     cmd("margin","融资买入与净买入",["-c",financeCode,shiftDay(disclosureDay,-10),disclosureDay],6),
@@ -91,8 +94,8 @@ function taskPlan(scope: SyncScope, closeDay: string, latest: string | null, asO
   ];
   return scope === "market_close" ? close : scope === "post_disclosure" ? disclosure : [...close,...disclosure];
 }
-type Options = { runner?: typeof runProcess; now?: Date; scheduledDay?: string; flowDay?: string; signal?: AbortSignal };
-function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
+type Options = { runner?: typeof runProcess; now?: Date; scheduledDay?: string; confirmedCloseDay?: string; flowDay?: string; signal?: AbortSignal };
+export function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
   const old = marketSyncStatus(ctx);
   const response = (accepted: boolean,already_running: boolean,message: string,status = old, completion: Promise<string | null> | null = null) =>
     ({ result:{accepted,already_running,scope,message,status},completion });
@@ -101,7 +104,7 @@ function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
   let day: string;
   try {
     opts.signal?.throwIfAborted();
-    if (!p.syncFile || !p.available || !p.pythonExists || !accessible(path.join(p.paths.root,"stock_market"),true)) return response(false,false,"旧库、Python 或同步模块不可用");
+    if (!p.syncFile || !p.available || !p.pythonExists || !accessible(path.join(p.paths.codeRoot,"stock_market"),true)) return response(false,false,"旧库、Python 或同步模块不可用");
     const now = opts.now ?? new Date();
     const today = opts.scheduledDay ?? chinaDay(now);
     const hhmm = new Intl.DateTimeFormat("en-GB",{timeZone:"Asia/Shanghai",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(now);
@@ -111,8 +114,8 @@ function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
     const archived = p.session(afterClose ? today : shiftDay(today,-1)).day;
     const known = p.all("SELECT session FROM calendar_day WHERE calendar_code='SSE' AND day=?",[today],"交易日历")[0]?.session;
     const todayClosed = afterClose && (opts.scheduledDay || known === "full" || known === "half" || (!known && weekday > 0 && weekday < 6));
-    day = todayClosed ? today : archived ?? "";
-    const disclosureDay = scope === "all" || (afterClose && opts.scheduledDay) ? day : archived ?? day;
+    day = opts.confirmedCloseDay ?? (todayClosed ? today : archived ?? "");
+    const disclosureDay = opts.confirmedCloseDay ?? (scope === "all" || (afterClose && opts.scheduledDay) ? day : archived ?? day);
     if (!day) return response(false,false,"没有可同步的已收盘交易日");
     const flowLatest = old.coverage.find(table => table.table === "market_money_flow_daily")?.max_date ?? null;
     if (opts.flowDay) {
@@ -122,7 +125,7 @@ function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
       }
     }
     const tasks = opts.flowDay
-      ? [cmd("stock_flow",`${opts.flowDay} 逐股与行业资金`,["-c",closeMetrics,"funds",opts.flowDay],9)]
+      ? [cmd("stock_flow",`${opts.flowDay} 逐股与行业资金`,["-c",stockFlow,opts.flowDay,opts.flowDay,"force"],12)]
       : taskPlan(scope,day,old.db_latest_day,today,disclosureDay,flowLatest);
     const state: StatusFile = { current_scope:scope,last_run_at:now.toISOString(),last_ok_at:null,last_error:null,db_latest_day:old.db_latest_day,running:true,
       tasks:tasks.map(({id,label})=>({id,label,status:"skipped",started_at:null,finished_at:null,exit_code:null,summary:"等待运行"})) };
@@ -147,7 +150,7 @@ function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
           opts.signal?.throwIfAborted();
           lease.write(state);
           try {
-            const r = await (opts.runner ?? runProcess)(p.paths.python,(retry ?? t).args,{cwd:p.paths.root,timeout:t.timeout,signal:opts.signal,recordWorker:lease.recordWorker});
+            const r = await (opts.runner ?? runProcess)(p.paths.python,(retry ?? t).args,{cwd:p.paths.codeRoot,env:{...process.env,VRA_MARKET_ROOT:p.paths.root,PYTHONPATH:p.paths.codeRoot},timeout:t.timeout,signal:opts.signal,recordWorker:lease.recordWorker});
             const lingering = lease.workerAlive();
             const failed = r.timedOut || opts.signal?.aborted || lingering;
             nonTradingDay ||= !failed && t.id === "market_prices" && r.code === 3;

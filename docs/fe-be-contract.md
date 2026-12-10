@@ -31,7 +31,7 @@
      }
      ```
 4. **客观合规口径**：所有面向小白的白话摘要与提示仅陈述统计事实与口径定义，不得含涨跌预测、买卖建议或推荐评级。
-5. **参考实现位置**：历史数据库位于 `VRA_LEGACY_STOCK_ROOT`（默认 `path.resolve(repoRoot, "..")`，本次环境为 `/Users/devon/1-project/stock`），旧版口径参考 `/Users/devon/1-project/stock/stock_market/`（`report.py`, `daily_structure.py`, `overview.js`, `flow_report.py`, `flow_dashboard.js`, `event_calendar.py`, `event_calendar.js`）。
+5. **参考实现位置**：市场档案默认位于私有数据根下的 `market/data/`，采集代码与建表文件在项目 `stock_market/`；使用与迁移见 [本机 Agent 手册](local-agent.md)。
 
 ---
 

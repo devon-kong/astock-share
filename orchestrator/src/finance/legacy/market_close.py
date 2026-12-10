@@ -40,7 +40,11 @@ def fetch_index(index_id, start, end, sessions, anchor):
         rows[day] = opening, high, low, close
     if not sessions <= rows.keys():
         raise ValueError(f'{index_id} 缺少指定交易日的日线')
-    if not anchor or anchor[0] not in rows or abs(rows[anchor[0]][3] - anchor[1]) > .011:
+    # Cold start has no private archive to compare against. Require the preceding
+    # exchange session as well as the requested bars; retain raw source and provenance.
+    if not anchor:
+        print(f'{index_id} 首次建库：备源日期/OHLC 已核验，无本地连续性锚点', flush=True)
+    elif anchor[0] not in rows or abs(rows[anchor[0]][3] - anchor[1]) > .011:
         raise ValueError(f'{index_id} 备源与最近归档收盘无法衔接')
     return rows, source
 

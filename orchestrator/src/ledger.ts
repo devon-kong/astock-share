@@ -382,6 +382,24 @@ export function listRecordsChecked(dataRoot: string, kind: string): { records: L
   return { records, issues };
 }
 
+/** Create-only receipt. Key comparison, validation against existing rows and publication share the normal writer lock. */
+export function insertOnce(dataRoot:string, kind:string, key:string, body:Record<string,unknown>, validate:(rows:LedgerRecord[], next:LedgerRecord)=>void) {
+  if (!/^[a-zA-Z0-9_-]{8,96}$/.test(key) || ENVELOPE_KEYS.some(k=>Object.hasOwn(body,k)) || checkRecord(kind,body)) throw new LedgerError('bad_record','invalid record');
+  const id=`${kind}_${crypto.createHash('sha256').update(key).digest('hex')}`, file=fileOf(dataRoot,kind);
+  return withLock(file,()=>{
+    const data=loadFile(file,kind), old=data.records.find(r=>r.id===id);
+    if(old){
+      const keys=Object.keys(old).filter(k=>!ENVELOPE_KEYS.some(field=>field===k));
+      if(keys.length!==Object.keys(body).length || keys.some(k=>old[k]!==body[k])) throw new LedgerError('conflict','request key already used');
+      return {record:old,inserted:false};
+    }
+    const at=nowIso(), next={...body,id,kind,created_at:at,updated_at:at};
+    validate(data.records,next); data.records.push(next);
+    saveVerified(file,kind,data,rs=>sameRecord(rs.find(r=>r.id===id),next));
+    return {record:next,inserted:true};
+  });
+}
+
 export function listRecords(dataRoot: string, kind: string): LedgerRecord[] {
   return listRecordsChecked(dataRoot, kind).records;
 }

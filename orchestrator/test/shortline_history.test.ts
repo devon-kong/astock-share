@@ -227,7 +227,10 @@ test(`超过东财保留期(${SOURCE_RETENTION_DAYS} 天)又没缓存的日子:�
     try {
       early.setCfg({ klines: K.slice(0, 2), daily: { "2026-09-01": day(30), "2026-09-02": day(31) } });
       await run(early, { date: "2026-09-02", days: "5" }, "2026-09-02T08:00:00Z");
-      fs.cpSync(path.join(early.dataRoot, "snapshots"), path.join(ctx.dataRoot, "snapshots"), { recursive: true });
+      // A backup includes the session content and raw aliases, not only snapshot pointers.
+      for (const dir of ["snapshots", "mcp"]) {
+        fs.cpSync(path.join(early.dataRoot, dir), path.join(ctx.dataRoot, dir), { recursive: true });
+      }
     } finally { cleanup(early); }
     const r2 = await run(ctx, { date: "2026-10-09", days: "5" }, "2026-10-10T08:00:00Z");
     assert.deepEqual(r2.series.filter((s) => s.status === "ok").map((s) => [s.date, s.cached, s.values.limit_up]),

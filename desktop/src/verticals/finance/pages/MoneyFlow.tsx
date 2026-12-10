@@ -126,6 +126,7 @@ export function MoneyFlow() {
 
   const activeDay = data?.meta.resolved_date ?? selectedDate;
   const nav = data?.calendar_nav;
+  const otherGaps = data?.meta.gaps.filter((gap) => gap !== data.plain_summary.source_note) ?? [];
 
   // AI Dock 上下文
   const aiContext = useMemo(() => {
@@ -478,6 +479,7 @@ export function MoneyFlow() {
                     ))}
                   </ul>
                 )}
+                {data.plain_summary.source_note && <p className="text-xs text-muted-foreground">{data.plain_summary.source_note}</p>}
                 <p className="text-[11px] text-muted-foreground/80">{data.plain_summary.caliber_note}</p>
               </div>
             </div>
@@ -807,9 +809,9 @@ export function MoneyFlow() {
             )}
           </GlassCard>
 
-          {data.meta.gaps.length > 0 && (
+          {otherGaps.length > 0 && (
             <p className="flex items-center gap-1.5 text-[11px] text-warning">
-              <Activity className="h-3.5 w-3.5 shrink-0" /> 数据缺口说明：{data.meta.gaps.join("；")}
+              <Activity className="h-3.5 w-3.5 shrink-0" /> 数据缺口说明：{otherGaps.join("；")}
             </p>
           )}
         </>

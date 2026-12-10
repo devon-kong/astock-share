@@ -244,6 +244,8 @@ def save_raw(out_dir: Optional[str], source: str, endpoint: str, content: bytes,
     safe_ep = re.sub(r"[^A-Za-z0-9_.-]+", "_", endpoint)[:60]
     prefix = "" if kind == "raw" else "extracted_"
     os.makedirs(os.path.join(out_dir, "raw"), exist_ok=True)
+    mcp_out = os.environ.get("VRA_MCP_RAW_OUT")
+    share = bool(mcp_out and os.path.abspath(out_dir) == mcp_out)
     for _ in range(5):
         name = f"{prefix}{source}_{safe_ep}_{stamp}_{os.getpid()}_{random.randrange(16**4):04x}.{ext}"
         # 🔴 raw_ref 是交换契约,固定用 `/`(计算库只认 raw/xxx);只有真实磁盘路径才用系统分隔符。
@@ -251,6 +253,12 @@ def save_raw(out_dir: Optional[str], source: str, endpoint: str, content: bytes,
         rel = f"raw/{name}"
         full = os.path.join(out_dir, "raw", name)
         try:
+            if share:
+                from pathlib import Path
+                from mcp_raw_store import install
+                alias = Path(full).absolute()
+                if install(alias.parents[2], alias, content, sha):
+                    return {"raw_ref": rel, "sha256": sha, "kind": kind}
             fd = os.open(full, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)  # 排他创建:已存在即失败,绝不覆盖
         except FileExistsError:
             continue
@@ -314,9 +322,10 @@ def lib_versions(*names: str) -> dict:
 
 
 def finish(result: dict, out_dir: Optional[str] = None) -> None:
-    """按 status 设退出码并输出 JSON;若给 out_dir,同时落盘到 <out_dir>/fetch/<script>.json。"""
+    """按 status 退出；研究运行写完整信封，MCP 服务从 stdout 保管引用。"""
     status = result.get("status", "failed")
-    if out_dir:
+    mcp_out = os.environ.get("VRA_MCP_ENVELOPE_OUT")
+    if out_dir and not (mcp_out and os.path.abspath(out_dir) == mcp_out):
         atomic_write_json(os.path.join(out_dir, "fetch", f"{result['script']}.json"), result)
     force_utf8_stdio()
     sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")

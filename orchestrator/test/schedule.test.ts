@@ -86,8 +86,8 @@ test("收盘摘要:只列事实,上榜按只数去重,美股指数不混进 A �
     "指数 上证指数 -0.79% · 创业板指 +1.20%",
     "涨停 43 · 炸板 12 · 跌停 5",
     "最高连板 3 板(紫竹高科)",
-    "主力净流入前三 半导体 +12.3 亿、电池 +4.5 亿",
-    "主力净流出前三 银行 -8.1 亿",
+    "主力净流入前三(东财板块估算，金额未独立核实) 半导体 +12.3 亿、电池 +4.5 亿",
+    "主力净流出前三(东财板块估算，金额未独立核实) 银行 -8.1 亿",
     "龙虎榜 上榜 2 只",
   ]);
   assert.doesNotMatch(m.lines.join("\n"), /建议|关注|买|卖|看好|评分/);
@@ -105,10 +105,11 @@ test("收盘摘要:块没取到如实写「没取到」,不写成 0", () => {
   assert.ok(empty.lines.includes("龙虎榜:还没有数据(可能还没公布)"), empty.lines.join("\n"));
 });
 
-test("收盘摘要:复盘日不是今天时(盘中手动运行),标出资金流是今天的", () => {
+test("收盘摘要:不把今日板块资金附到旧复盘日", () => {
   const m = closeDigestMessage(reviewPage({}, { review_date: "2026-09-30", review_reason: "今天还没收盘,显示上一个交易日" }), indices, "2026-10-08");
   assert.equal(m.title, "收盘摘要 2026-09-30");
-  assert.ok(m.lines.some((l) => l.startsWith("主力净流入前三(今天的)")));
+  assert.ok(m.lines.includes("板块资金流:没取到"));
+  assert.doesNotMatch(m.lines.join("\n"), /半导体|银行/);
   assert.match(m.lines[1]!, /\(行情日 2026-10-08\)$/);
 });
 
@@ -119,8 +120,8 @@ test("收盘摘要:东财不通、板块资金流换新浪时,用新浪净额并
     ev("board_net_sina", -2.1e8, { record_key: "new_yh", note: "银行 排名 49;领涨 某银行;新浪口径(流入 − 流出),不是东财主力净额" }),
   ] } };
   const m = closeDigestMessage(reviewPage({ board_flow: sinaFlow }), indices, "2026-10-08");
-  assert.ok(m.lines.includes("板块净流入前三(新浪口径) 玻璃行业 +9.8 亿"), m.lines.join("\n"));
-  assert.ok(m.lines.includes("板块净流出前三(新浪口径) 银行 -2.1 亿"), m.lines.join("\n"));
+  assert.ok(m.lines.includes("板块净流入前三(新浪板块估算，金额未独立核实) 玻璃行业 +9.8 亿"), m.lines.join("\n"));
+  assert.ok(m.lines.includes("板块净流出前三(新浪板块估算，金额未独立核实) 银行 -2.1 亿"), m.lines.join("\n"));
   assert.ok(!m.lines.includes("板块资金流:没取到"));
   assert.doesNotMatch(m.lines.join("\n"), /主力净/);
 });

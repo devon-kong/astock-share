@@ -30,19 +30,19 @@ import { snapshotKey, writeSnapshot } from "../src/snapshot.ts";
 
 const repoRoot=repoRootFromHere();
 const source=legacyPaths(repoRoot);
-const real=Boolean(process.env.VRA_LEGACY_STOCK_ROOT);
+const real=process.env.VRA_TEST_MARKET_ARCHIVE === "1";
 const latest="2026-12-07", pivot="2025-06-05";
 const sig=new AbortController().signal;
 
 function context(t:TestContext):ServiceContext {
   const dataRoot=fs.mkdtempSync(path.join(os.tmpdir(),"legacy-views-"));
   t.after(()=>fs.rmSync(dataRoot,{recursive:true,force:true}));
-  return {repoRoot,dataRoot,python:process.env.PYTHON ?? "python3",node:process.execPath};
+  return {repoRoot,dataRoot,python:process.env.VRA_PYTHON ?? process.env.PYTHON ?? "python3",node:process.execPath};
 }
 function useRoot(t:TestContext,root:string) {
-  const previous=process.env.VRA_LEGACY_STOCK_ROOT;
-  process.env.VRA_LEGACY_STOCK_ROOT=root;
-  t.after(()=>{ if(previous===undefined) delete process.env.VRA_LEGACY_STOCK_ROOT; else process.env.VRA_LEGACY_STOCK_ROOT=previous; });
+  const previous=process.env.VRA_MARKET_ROOT;
+  process.env.VRA_MARKET_ROOT=root;
+  t.after(()=>{ if(previous===undefined) delete process.env.VRA_MARKET_ROOT; else process.env.VRA_MARKET_ROOT=previous; });
 }
 const closeTo=(got:number|null,want:number,epsilon=0.01)=>assert.ok(got!==null && Math.abs(got-want)<epsilon,`${got} != ${want}`);
 async function until(pred:()=>boolean, reason:string) {
@@ -54,6 +54,7 @@ function fixture(t:TestContext, python:string) {
   useRoot(t,root);
   for(const dir of ["data","stock_market",".venv/bin"]) fs.mkdirSync(path.join(root,dir),{recursive:true});
   fs.writeFileSync(path.join(root,".venv/bin/python"),python,{mode:0o700});
+  ctx.python=path.join(root,".venv/bin/python");
   const sqlite=path.join(root,"data/market.sqlite"), db=new DatabaseSync(sqlite);
   db.exec(`CREATE TABLE calendar_day(calendar_code,day,session); INSERT INTO calendar_day VALUES('SSE','2026-12-04','full'),('SSE','2026-12-07','full');
     CREATE TABLE index_daily(index_id,trade_date); INSERT INTO index_daily VALUES('000001.SH','2026-12-04');`);
@@ -76,6 +77,7 @@ function trackedFiles() {
 }
 
 test("real archive: contracts, units, PIT, overlays and read-only GETs", {skip:!real}, async t=>{
+  useRoot(t,source.root);
   const ctx=context(t), before=trackedFiles();
   assert.equal(marketSyncStatus(ctx).available,true);
   assert.equal(marketSyncStatus(ctx).coverage.length,10);
@@ -225,6 +227,98 @@ test("行业补充明细供板块、行业和个股下钻复用，完整原档�
   assert.equal(other.latest_detail_date,null);
 });
 
+test("原档资金保留；逐日披露价差与单边证据，待重试不改净额",async t=>{
+  const {ctx,sqlite}=fixture(t,"unused");
+  const db=new DatabaseSync(sqlite);
+  db.exec(`INSERT INTO index_daily VALUES ('000001.SH','2026-12-07');
+    CREATE TABLE market_money_flow_daily(trade_date,dimension,scope_id,net_minor,super_net_minor,large_net_minor,super_in_minor,super_out_minor);
+    INSERT INTO market_money_flow_daily VALUES ('2026-12-04','market','SSE_A',100,50,50,600,550),('2026-12-07','market','SSE_A',300,100,200,900,800);
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+        super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+    INSERT INTO stock_money_flow_daily VALUES
+      ('2026-12-04','sh600001','SSE_A','SSE_MAIN_A','行业',100,50,50,600,600,0,0,-50),
+      ('2026-12-07','sh600001','SSE_A','SSE_MAIN_A','行业',300,100,200,900,900,0,0,2);
+    CREATE TABLE sina_flow_quality(trade_date,scope_id,traded_count,price_differences,tencent_compared,tencent_differences,
+        same_day_sides,side_amount_differences,valuation_snapshot_id,source_through);
+    INSERT INTO sina_flow_quality VALUES ('2026-12-07','SSE_A',1,1,1,0,0,0,41,'2026-12-08T03:00:00Z');
+    CREATE TABLE sina_flow_session(trade_date,completed,retry_for);
+    INSERT INTO sina_flow_session VALUES ('2026-12-07',1,'2026-12-07');`);
+  db.close();
+  const past=await moneyFlow(ctx,{date:'2026-12-04',market:'SSE',industry:'行业'});
+  assert.equal(past.flow_quality,null);
+  assert.match(past.plain_summary.source_note ?? '',/差异数未知/);
+  assert.equal(past.drilldown?.top_buy[0]?.return_pct,null);
+  assert.equal(past.tiers.rows[0]?.inflow,null);
+  const current=await moneyFlow(ctx,{date:'2026-12-07',market:'SSE',industry:'行业',signal:'gross_in'});
+  assert.equal(current.kpis.large_net,3);
+  assert.equal(current.drilldown?.top_buy[0]?.return_pct,2);
+  assert.equal(current.flow_quality?.price_compared,1);
+  assert.equal(current.flow_quality?.price_differences,1);
+  assert.equal(current.flow_quality?.tencent_differences,0); // real agreement
+  assert.equal(current.flow_quality?.side_amount_differences,null); // no comparison
+  assert.match(current.plain_summary.source_note ?? '',/与东财收盘价不同/);
+  assert.ok(current.meta.gaps.includes(current.plain_summary.source_note!));
+  assert.match(current.meta.gaps.join('；'),/差异原因未确定.*0\/1.*待重试/);
+  assert.ok(current.tiers.rows.every(r=>r.inflow===null && r.outflow===null));
+  assert.deepEqual(current.correlation.points,[]);
+  const review=await dailyReview(ctx,{date:'2026-12-07',market:'SSE'});
+  assert.equal(review.kpi.large_net,3);
+  assert.match(review.kpi.flow_note ?? '',/资金.*未独立核实.*1\/1/);
+  const trends=await marketTrends(ctx,{from:'2026-12-04',to:'2026-12-07',market:'SSE',overlays:'flow'});
+  assert.match(trends.meta.gaps.join('；'),/1\/2 个交易日.*其中 1 日有差异/);
+});
+
+// Opt-in: a local backup of market.sqlite with the three-day --audit-close applied.
+test("audited archive: funds page HTTP and scoped Agent HTTP expose the same independent comparison", {skip:!process.env.VRA_TEST_AUDITED_FLOW_DB}, async t=>{
+  const ctx=context(t), file=path.resolve(process.env.VRA_TEST_AUDITED_FLOW_DB!);
+  const root=path.join(ctx.dataRoot,'market');
+  fs.mkdirSync(path.join(root,'data'),{recursive:true});
+  fs.symlinkSync(file,path.join(root,'data/market.sqlite'),'file');
+  useRoot(t,root);
+  const before=fs.statSync(file);
+  // Isolated test-only server and grant; never read real authorization or start sync.
+  const token='public-view-test-bearer', marketToken='a'.repeat(64);
+  const grants=path.join(ctx.dataRoot,'agent-grants');
+  fs.mkdirSync(grants);
+  fs.writeFileSync(path.join(grants,createHash('sha256').update(marketToken).digest('hex')+'.json'),JSON.stringify({scope:'market'}));
+  const server=createApiServer(ctx,{token}).listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
+  const base=`http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const get=async(date:string)=>{
+    const r=await fetch(base+'/view/money_flow?date='+date,{headers:{authorization:`Bearer ${token}`}});
+    assert.equal(r.status,200);
+    return await r.json() as Awaited<ReturnType<typeof moneyFlow>>;
+  };
+  for (const [day,compared,different] of [['2026-12-07',5578,2650],['2026-12-08',5579,1610],['2026-12-09',5580,3104]] as const) {
+    const r=await get(day), sameDay=day==='2026-12-07';
+    assert.equal(r.meta.resolved_date,day);
+    assert.equal(r.flow_quality?.price_compared,compared);
+    assert.equal(r.flow_quality?.price_differences,different);
+    assert.equal(r.flow_quality?.tencent_compared,sameDay ? compared : 0);
+    assert.equal(r.flow_quality?.tencent_differences,sameDay ? 0 : null);
+    assert.equal(r.flow_quality?.same_day_sides,sameDay ? compared : 0);
+    assert.equal(r.flow_quality?.side_amount_differences,sameDay ? 5528 : null);
+    assert.ok(r.tiers.rows.every(x=>sameDay ? x.inflow!==null && x.outflow!==null : x.inflow===null && x.outflow===null));
+    const note=r.plain_summary.source_note!;
+    assert.match(note,new RegExp(`${different}/${compared}.*与东财收盘价不同，差异原因未确定`));
+    assert.match(note,sameDay ? /腾讯.*0 只不一致/ : /没有可用的腾讯/);
+    assert.ok(r.meta.gaps.includes(note));
+    const agent=await fetch(base+'/local-op/market',{method:'POST',headers:{authorization:`Bearer ${marketToken}`,'content-type':'application/json'},
+      body:JSON.stringify({scope:'money_flow',date:day})});
+    assert.equal(agent.status,200);
+    const snap=await agent.json() as Awaited<ReturnType<typeof agentSnapshot>>;
+    assert.equal(snap.portfolio,undefined);
+    assert.deepEqual(snap.money_flow?.flow_quality,r.flow_quality);
+    assert.equal(snap.money_flow?.plain_summary.source_note,note);
+    assert.ok(snap.money_flow?.meta.gaps.includes(note));
+    assert.equal(snap.money_flow?.kpis.large_net,r.kpis.large_net);
+  }
+  const after=fs.statSync(file);
+  assert.equal(after.mtimeMs,before.mtimeMs);
+  assert.equal(after.size,before.size);
+});
+
 test("absent archive returns explicit missing-data gaps and creates nothing",async t=>{
   const ctx=context(t);
   useRoot(t,path.join(ctx.dataRoot,"absent"));
@@ -258,7 +352,7 @@ test("incremental sync is single-flight and persists per-task results without ru
   const ok={code:0,stdout:"archived",stderr:"",timedOut:false};
   const runner=async(file:string,args:string[],options:{cwd:string})=>{
     assert.equal(file,path.join(root,".venv/bin/python"));
-    assert.equal(options.cwd,root);
+    assert.equal(options.cwd,ctx.repoRoot);
     calls.push(args);
     if(calls.length===1) return barrier;
     return calls.length===2 ? {...ok,code:2,stderr:"mock failure"} : ok;
@@ -269,11 +363,11 @@ test("incremental sync is single-flight and persists per-task results without ru
   assert.equal(first.status.running,true);
   assert.equal(marketSyncStatus(ctx).current_scope,"market_close");
   assert.equal(triggerMarketSync(other,"post_disclosure",{runner,now}).already_running,true);
-  process.env.VRA_LEGACY_STOCK_ROOT=alias;
+  process.env.VRA_MARKET_ROOT=alias;
   try {
     assert.equal(marketSyncStatus(other).current_scope,"market_close");
     assert.equal(triggerMarketSync(other,"post_disclosure",{runner,now}).already_running,true);
-  } finally { process.env.VRA_LEGACY_STOCK_ROOT=root; }
+  } finally { process.env.VRA_MARKET_ROOT=root; }
   release(ok);
   for(let i=0;i<100 && marketSyncStatus(ctx).running;i++) await delay(10);
   assert.deepEqual(calls[0]?.slice(-2),[latest,"2026-12-05"]);
@@ -397,8 +491,8 @@ test("legacy responses normalize persisted tasks and nullable event fields to th
 
 test("HTTP accepts immediately; all three scheduled slots wait, fail truthfully and retry without blocking the five existing jobs",{skip:process.platform==="win32"},async t=>{
   const {ctx,root}=fixture(t,`#!/bin/sh
-while [ -f hold ]; do sleep 0.02; done
-if [ -f fail ]; then exit 2; fi
+while [ -f "$VRA_MARKET_ROOT/hold" ]; do sleep 0.02; done
+if [ -f "$VRA_MARKET_ROOT/fail" ]; then exit 2; fi
 printf '%s\\n' done
 `);
   const store=path.join(root,"data/.vra-sync/market.sqlite.state.sqlite");
@@ -566,7 +660,7 @@ test("snapshot HTTP requires direct loopback Bearer and is not a built-in tool",
   }
   assert.equal((await readonlyPortfolio()).excursion_skipped,1);
   assert.equal(fs.existsSync(path.join(ctx.dataRoot,"mcp")),false);
-  const endpoint="tx_kline", out_dir=path.join(ctx.dataRoot,"mcp","preseeded"), raw_ref="raw/extracted_kline.json";
+  const endpoint="tx_kline", out_dir=path.join(ctx.dataRoot,"mcp","default"), raw_ref="raw/extracted_kline.json";
   fs.mkdirSync(path.join(out_dir,"raw"),{recursive:true});
   fs.writeFileSync(path.join(out_dir,raw_ref),JSON.stringify({rows:[{date:start,high:11,low:9},{date:end,high:13,low:10}]}));
   writeSnapshot(ctx.dataRoot,snapshotKey(endpoint,symbol,{period:"day",adjust:"",start,end}),{endpoint,symbol},
@@ -574,7 +668,7 @@ test("snapshot HTTP requires direct loopback Bearer and is not a built-in tool",
   const hit=await readonlyPortfolio();
   assert.equal(hit.excursion_skipped,0);
   assert.equal(hit.excursion_available,true);
-  assert.equal(fs.existsSync(path.join(ctx.dataRoot,"mcp/default")),false);
+  assert.equal(fs.existsSync(path.join(ctx.dataRoot,"mcp/default/fetch")),false);
 });
 
 test("legacy routes and the three Beijing-time slots are registered",()=>{
