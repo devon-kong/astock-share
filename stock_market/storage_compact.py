@@ -392,13 +392,26 @@ def prune_cold_stock_flow(
     skipped_days: dict[str, list[str]] = {}
     deleted_rows = 0
 
+    has_rev_table = _has_table(db, "review_fact_revision")
     with db:
         for day in cold_days:
             ready, missing = check_day_compact_ready(db, day)
             if not ready:
                 skipped_days[day] = missing
                 continue
+            saved_ver = None
+            if has_rev_table:
+                rev_row = db.execute(
+                    "SELECT version FROM review_fact_revision WHERE trade_date=?", (day,)
+                ).fetchone()
+                if rev_row is not None:
+                    saved_ver = rev_row[0]
             cur = db.execute("DELETE FROM stock_money_flow_daily WHERE trade_date=?", (day,))
+            if saved_ver is not None:
+                db.execute(
+                    "UPDATE review_fact_revision SET version=? WHERE trade_date=?",
+                    (saved_ver, day),
+                )
             deleted_rows += cur.rowcount
             pruned_days.append(day)
 

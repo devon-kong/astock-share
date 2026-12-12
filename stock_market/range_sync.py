@@ -450,6 +450,27 @@ def _sync_margin_flow(db: sqlite3.Connection, missing: list[str], start: str, en
     return {"status": "ok", "missing": len(missing), "fetches": 1}
 
 
+def _days_missing_treasury(db_path: Path, candidate_days: list[str]) -> list[str]:
+    if not candidate_days:
+        return []
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as ro:
+        if not _table_exists(ro, "vra_review_close"):
+            return list(candidate_days)
+        have_bond: set[str] = set()
+        for day, raw in ro.execute(
+            "SELECT trade_date, payload FROM vra_review_close "
+            "WHERE kind='index_valuation' AND trade_date BETWEEN ? AND ?",
+            (candidate_days[0], candidate_days[-1]),
+        ):
+            try:
+                p = json.loads(raw)
+                if p.get("treasury_10y_percent") is not None:
+                    have_bond.add(str(day))
+            except Exception:
+                pass
+    return [d for d in candidate_days if d not in have_bond]
+
+
 def _sync_margin_and_valuation(
     db_path: Path,
     missing_margin: list[str],
@@ -459,28 +480,40 @@ def _sync_margin_and_valuation(
     storage: str,
 ) -> dict[str, Any]:
     evidence_mode = "hash_only" if storage == "compact" else "full_archive"
-    out: dict[str, Any] = {}
     if not missing_margin and not missing_val:
         return {
             "margin_balance": {"status": "skipped", "missing": 0, "fetches": 0, "note": "skipped (0 missing)"},
             "index_valuation": {"status": "skipped", "missing": 0, "fetches": 0, "note": "skipped (0 missing)"},
         }
-    req_start = min(*(missing_margin or [end]), *(missing_val or [end]))
-    req_end = max(*(missing_margin or [start]), *(missing_val or [start]))
-    bf = margin_valuation.backfill(db_path, req_start, req_end)
-    perf = margin_valuation.backfill_csindex_perf(db_path, start, end, evidence_mode=evidence_mode)
+
+    missing_bond = _days_missing_treasury(db_path, missing_val)
+    need_backfill_days = sorted(set(missing_margin) | set(missing_bond))
+
+    bf: dict[str, Any] = {}
+    bf_ran = False
+    if need_backfill_days:
+        bf = margin_valuation.backfill(db_path, need_backfill_days[0], need_backfill_days[-1])
+        bf_ran = True
+
+    perf: dict[str, Any] = {"written": 0, "fetches": 0}
+    if missing_val:
+        perf = margin_valuation.backfill_csindex_perf(
+            db_path, missing_val[0], missing_val[-1], evidence_mode=evidence_mode
+        )
+
+    out: dict[str, Any] = {}
     out["margin_balance"] = {
         "status": "skipped" if not missing_margin else "ok",
         "missing": len(missing_margin),
-        "written": bf.get("margin", {}).get("written", 0),
-        "fetches": 0 if not missing_margin else 1,
+        "written": bf.get("margin", {}).get("written", 0) if bf_ran else 0,
+        "fetches": 1 if (bf_ran and missing_margin) else 0,
     }
     out["index_valuation"] = {
         "status": "skipped" if not missing_val else "ok",
         "missing": len(missing_val),
-        "written": bf.get("valuation", {}).get("written", 0) + perf.get("written", 0),
-        "perf_written": perf.get("written", 0),
-        "fetches": (0 if not missing_val else 1) + perf.get("fetches", 0),
+        "written": (bf.get("valuation", {}).get("written", 0) if bf_ran else 0) + int(perf.get("written", 0)),
+        "perf_written": int(perf.get("written", 0)),
+        "fetches": (1 if (bf_ran and missing_bond) else 0) + int(perf.get("fetches", 0)),
     }
     return out
 
@@ -498,16 +531,36 @@ def _sync_public_pools(db: sqlite3.Connection, db_path: Path, missing: list[str]
 
 def _sync_money_flow(
     db: sqlite3.Connection,
+    db_path: Path,
     missing: list[str],
     end_day: str,
     storage: str,
+    *,
+    refresh_fn=None,
 ) -> dict[str, Any]:
     if not missing:
         return {"status": "skipped", "missing": 0, "fetches": 0, "sina_num": 0, "note": "skipped (0 missing)"}
     sina_num = _sina_page_size(missing, end_day)
-    from .money_flow import refresh
-    refresh(db, missing[0], missing[-1], rolling=(sina_num == 30))
-    sec_res = build_sector_daily_stats(db, missing)
+    if refresh_fn is None:
+        from .money_flow import refresh as refresh_fn
+    refresh_fn(db, missing[0], missing[-1], rolling=(sina_num == 30))
+    synced_days = [
+        str(r[0]) for r in db.execute(
+            "SELECT DISTINCT trade_date FROM stock_money_flow_daily "
+            "WHERE trade_date BETWEEN ? AND ? ORDER BY trade_date",
+            (missing[0], missing[-1]),
+        ).fetchall()
+    ]
+    sec_res = build_sector_daily_stats(db, synced_days)
+    db.commit()
+    published_caches = 0
+    if synced_days:
+        from .review_facts import ensure_revision_triggers, publish_flow_day, publish_history_flow_day
+        ensure_revision_triggers(db_path)
+        for day in synced_days:
+            publish_flow_day(db_path, day)
+            publish_history_flow_day(db_path, day)
+            published_caches += 1
     prune_res = prune_cold_stock_flow(db, keep_days=5) if storage == "compact" else None
     return {
         "status": "ok",
@@ -515,6 +568,7 @@ def _sync_money_flow(
         "fetches": 1,
         "sina_num": sina_num,
         "sector_rows": sec_res["rows"],
+        "published_caches": published_caches,
         "pruned_days": prune_res["pruned_days"] if prune_res else [],
     }
 
@@ -667,7 +721,7 @@ def run_range_sync(
                     res = custom["money_flow"](db, missing["money_flow"], start_day, end_day, storage, sina_num)
                     res.setdefault("sina_num", sina_num)
                     return res
-                return _sync_money_flow(db, missing["money_flow"], end_day, storage)
+                return _sync_money_flow(db, target_db, missing["money_flow"], end_day, storage)
 
             run_family("money_flow", _run_slow)
 

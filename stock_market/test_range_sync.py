@@ -3,6 +3,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from stock_market import range_sync as RS
 from stock_market.free_public import ensure_free_pool_summary_schema
@@ -205,6 +206,122 @@ class RangeSyncTest(unittest.TestCase):
             )
             self.assertTrue(res["ok"])
             self.assertEqual(seen_nums, [30])
+
+    def test_sync_money_flow_compact_publishes_caches_and_prunes_cold_days(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "market.sqlite"
+            db = connect_db(db_path)
+            db.executescript(Path(RS.__file__).with_name("supplemental.sql").read_text())
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS sina_flow_quality(trade_date TEXT, scope_id TEXT, traded_count INTEGER, "
+                "price_differences INTEGER, tencent_compared INTEGER, tencent_differences INTEGER, same_day_sides INTEGER, "
+                "side_amount_differences INTEGER, valuation_snapshot_id INTEGER, PRIMARY KEY(trade_date, scope_id))"
+            )
+            days = [
+                "2025-06-24", "2025-06-25", "2025-06-26", "2025-06-27",
+                "2025-06-30", "2025-07-01", "2025-07-02",
+            ]
+            _seed_calendar(db, days)
+
+            def fake_refresh(conn, start, end, rolling=False):
+                for d in days:
+                    if not (start <= d <= end):
+                        continue
+                    conn.execute(
+                        "INSERT OR REPLACE INTO stock_money_flow_daily("
+                        "symbol,trade_date,scope_id,board,industry,snapshot_id,"
+                        "net_minor,super_net_minor,large_net_minor,small_net_minor,retail_net_minor,"
+                        "super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct) "
+                        "VALUES('sh600001',?,'SSE_A','SSE_MAIN_A','银行',1,100,60,40,0,0,500,500,200,200,1.5)",
+                        (d,),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO market_money_flow_daily("
+                        "trade_date,dimension,scope_id,stock_count,traded_count,net_minor,"
+                        "super_net_minor,large_net_minor,small_net_minor,retail_net_minor,"
+                        "super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor) "
+                        "VALUES(?,'market','ALL_A',1,1,100,60,40,0,0,500,500,200,200)",
+                        (d,),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO sina_flow_quality("
+                        "trade_date,scope_id,traded_count,price_differences,tencent_compared,"
+                        "tencent_differences,same_day_sides,side_amount_differences,valuation_snapshot_id) "
+                        "VALUES(?,'SSE_A',1,0,0,0,1,0,1)",
+                        (d,),
+                    )
+                conn.commit()
+
+            res = RS._sync_money_flow(db, db_path, days, days[-1], "compact", refresh_fn=fake_refresh)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["published_caches"], 7)
+            self.assertEqual(sorted(res["pruned_days"]), ["2025-06-24", "2025-06-25"])
+
+            # Verify flow_day & history_flow_day caches exist for all 7 days
+            for kind in ("flow_day", "history_flow_day"):
+                cnt = db.execute("SELECT count(*) FROM vra_review_close WHERE kind=?", (kind,)).fetchone()[0]
+                self.assertEqual(cnt, 7, f"expected 7 {kind} rows")
+
+            # Verify stock_money_flow_daily keeps only latest 5 days
+            remaining = [r[0] for r in db.execute("SELECT DISTINCT trade_date FROM stock_money_flow_daily ORDER BY trade_date")]
+            self.assertEqual(remaining, days[2:])
+
+            # Verify sector_daily_stats retains all 7 days
+            sec_days = [r[0] for r in db.execute("SELECT DISTINCT trade_date FROM sector_daily_stats ORDER BY trade_date")]
+            self.assertEqual(sec_days, days)
+            db.close()
+
+    def test_sync_margin_and_valuation_decouples_perf_from_margin_backfill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "market.sqlite"
+            db = connect_db(db_path)
+            db.executescript(Path(RS.__file__).with_name("supplemental.sql").read_text())
+            days = ["2024-12-30", "2024-12-31"]
+            _seed_calendar(db, days)
+            # Both days already have margin_balance AND treasury_10y_percent; only pe_perf_ttm is missing!
+            for d in days:
+                db.execute(
+                    "INSERT INTO vra_review_close VALUES(?, 'margin_balance', ?)",
+                    (d, json.dumps({"date": d, "kind": "margin_balance", "balance": 1000.0})),
+                )
+                db.execute(
+                    "INSERT INTO vra_review_close VALUES(?, 'index_valuation', ?)",
+                    (d, json.dumps({
+                        "date": d, "kind": "index_valuation",
+                        "pe_total": None, "treasury_10y_percent": 1.68, "treasury_10y_date": d,
+                    })),
+                )
+            db.commit()
+            db.close()
+
+            with (
+                mock.patch.object(RS.margin_valuation, "backfill") as m_bf,
+                mock.patch.object(
+                    RS.margin_valuation, "backfill_csindex_perf",
+                    return_value={"written": 2, "fetches": 2, "skipped": False},
+                ) as m_perf,
+            ):
+                out = RS._sync_margin_and_valuation(db_path, [], days, days[0], days[-1], "compact")
+                m_bf.assert_not_called()
+                m_perf.assert_called_once_with(db_path, days[0], days[-1], evidence_mode="hash_only")
+                self.assertEqual(out["margin_balance"]["status"], "skipped")
+                self.assertEqual(out["margin_balance"]["fetches"], 0)
+                self.assertEqual(out["index_valuation"]["perf_written"], 2)
+
+            # Converse: only margin_balance is missing, index_valuation is complete -> perf NOT called
+            with (
+                mock.patch.object(
+                    RS.margin_valuation, "backfill",
+                    return_value={"margin": {"written": 2}, "valuation": {"written": 0}},
+                ) as m_bf,
+                mock.patch.object(RS.margin_valuation, "backfill_csindex_perf") as m_perf,
+            ):
+                out2 = RS._sync_margin_and_valuation(db_path, days, [], days[0], days[-1], "compact")
+                m_bf.assert_called_once_with(db_path, days[0], days[-1])
+                m_perf.assert_not_called()
+                self.assertEqual(out2["margin_balance"]["written"], 2)
+                self.assertEqual(out2["index_valuation"]["status"], "skipped")
+                self.assertEqual(out2["index_valuation"]["fetches"], 0)
 
 
 if __name__ == "__main__":
