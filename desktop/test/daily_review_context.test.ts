@@ -195,14 +195,28 @@ test("历史复盘摘要带上恢复的指数/资金事实与未归档缺口，�
       promotion_base: 95, promotion_promoted: 10, promotion_rate: 0.105, money_effect_sample: 108,
       money_effect_avg_ret: 0.869444, money_effect_median_ret: -0.565, deep_loss5: 12, dragon_rows: 69, dragon_stocks: 59,
       fetched_at: "2026-12-09T21:51:38+08:00", note: "压缩事实" },
+    margin_history: { date: "2026-12-09", scopes: 3, buy: 100, repay: 90, net: 1873333656,
+      balance: 2227864692011, financing: 2197255436799, short: 30609255212, financingBuy: 135736113925,
+      floatPct: 2.490618, chg5: -5000005038, chg20: -74429647458, netBuy5: -5021213351, series: [],
+      status: "observed", market: "CN", market_label: "全市场（沪深京）", unit: "CNY", source: "eastmoney",
+      source_label: "东方财富数据中心 RPTA_RZRQ_LSHJ", source_url: null, source_window: ["2025-11-28","2026-12-09"],
+      fetched_at: "2026-12-10T23:18:19+08:00", as_of: "2026-12-09", missing: [], missing_days: 0,
+      coverage: { archived: 60, expected: 60 }, note: "两融 note" },
+    valuation_history: { date: "2026-12-09", pe: 13.76, dy: 3.01, peCalc: 15.04, dyCalc: 2.69, y10: 1.5368,
+      y10Date: "2026-12-09", ey: 7.27, dySpread: 1.47, eySpread: 5.73, series: [], status: "observed", market: "CN",
+      market_label: "沪深300（跨沪深两市）", index_code: "000300", index_name: "沪深300", unit_pe: "倍", unit_yield: "%",
+      source: "csindex+chinabond", source_label: "中证指数官网（总股本口径）+ 中债国债收益率曲线", source_url: null,
+      source_window: ["2026-11-13","2026-12-10"], fetched_at: "2026-12-10T23:18:20+08:00", as_of: "2026-12-09",
+      revision: 1, missing: [], missing_days: 49, coverage: { archived: 11, expected: 60 }, note: "估值 note" },
     industry_perf: { day_top: [], day_bottom: [], cum5_top: [], cum5_bottom: [], top_turnover_industry: null, note: "测试" },
     connect: { rows: [], note: null }, events: { calendar_day_count: 0, calendar_top3: [], slots: [] },
   };
-  const summary = vm.runInNewContext(compiled, {
+  const globals = {
     dataReady: true, isHistorical: true, pageMeta: null, pageErr: null, ctx: undefined, globalIdx: [], globalErr: null,
     globalDone: true, reviewLines: () => [], R: {}, bizDay: null, tiers: null, tiersErr: "", tiersSummary: () => [],
     legacy,
-  }) as string;
+  };
+  const summary = vm.runInNewContext(compiled, globals) as string;
   assert.match(summary, /【历史指数中长期位置·归档】国证A指/);
   assert.match(summary, /【历史行业资金·金额新浪\/涨跌幅东财】/);
   assert.match(summary, /【历史成交额居前·金额新浪\/涨跌幅东财】中际旭创/);
@@ -212,4 +226,33 @@ test("历史复盘摘要带上恢复的指数/资金事实与未归档缺口，�
   assert.match(summary, /21档\+独立池/);
   assert.match(summary, /不宣称互斥/);
   assert.match(summary, /【缺口】历史逐日池只有/);
+  assert.match(summary, /【历史两融·全市场（沪深京）】2026-12-09 两融余额 22278.65 亿/);
+  assert.match(summary, /融资净买入 18.73 亿/);
+  const missingScope = { ...legacy, margin_history: { ...legacy.margin_history,
+    balance: null, financing: null, net: null, buy: null, repay: null, scopes: 1,
+    flow_sources: {net:"missing",buy:"missing",repay:"missing"},
+    flow_note: "三所披露覆盖 1/3（缺 SZSE/BSE）；融资净买入三所有效字段 1/3，缺可信全国值，留空。",
+    note: "该日无两融余额；三所披露覆盖 1/3（缺 SZSE/BSE）" } };
+  const partialSummary = vm.runInNewContext(compiled, {...globals,legacy:missingScope}) as string;
+  assert.match(partialSummary,/融资净买入 —/); assert.match(partialSummary,/缺 SZSE\/BSE/);
+  const fallbackSummary = vm.runInNewContext(compiled, {...globals,legacy:{...missingScope,margin_history:{...missingScope.margin_history,
+    net:1873333656, flow_sources:{net:"national",buy:"missing",repay:"missing"},
+    flow_note:"三所披露覆盖 1/3（缺 SZSE/BSE）；融资净买入改按同日东财全国汇总。"}}}) as string;
+  assert.match(fallbackSummary,/融资净买入 18.73 亿/);assert.match(fallbackSummary,/同日东财全国汇总/);
+  assert.doesNotMatch(fallbackSummary,/三所融资净买入 18\.73 亿/);
+  assert.match(summary, /【历史沪深300估值·跨沪深两市】2026-12-09 市盈率 13.76 倍/);
+  assert.match(summary, /10 年国债 1.5368%/);
+  const retained = {
+    ...legacy,
+    valuation_history: {
+      ...legacy.valuation_history,
+      status: "partial",
+      retained_metrics: ["treasury_10y_percent"],
+      errors: { treasury_10y_percent: "TimeoutError: bond" },
+      metric_states: { treasury_10y_percent: "retained" },
+    },
+  };
+  const retainedSummary = vm.runInNewContext(compiled, { ...globals, legacy: retained }) as string;
+  assert.match(retainedSummary, /本次采集失败\/缺行：10 年国债（TimeoutError: bond）/);
+  assert.match(retainedSummary, /已保留同一交易日上次成功值/);
 });

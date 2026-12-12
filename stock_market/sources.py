@@ -26,6 +26,7 @@ EM = 'https://data.eastmoney.com/hsgt/index.html'
 BSE_START = '2021-11-15'
 BSE_INDEX_START = '2022-04-29'
 BSE_INDEX_PUBLISHED = '2022-11-21'
+BSE_BACKFILL_PROVIDER = 'BSE-index-close-backfill'
 CONNECT_CUT = '2024-08-19'
 INDEXES = {
     '000001.SH': ('上证综指', 'SSE', '1.000001', '1990-12-19', '1991-07-15', SSE + 'market/sseindex/overview/'),
@@ -141,35 +142,53 @@ def index_series(index_id, start, end, refresh=False):
     return rows, snap
 
 
-def sse_daily(day, refresh):
+def sse_daily_query(day):
+    if day < '2021-12-27':
+        return {'searchDate': day, 'sqlId': 'COMMON_SSE_SJ_GPSJ_CJGK_DAYCJGK_C', 'stockType': '90'}
+    return {'sqlId': 'COMMON_SSE_SJ_GPSJ_CJGK_MRGK_C', 'PRODUCT_CODE': '01,02,03,11,17',
+            'type': 'inParams', 'SEARCH_DATE': day}
+
+
+def parse_sse_daily(body, day):
     old = day < '2021-12-27'
-    url = 'https://query.sse.com.cn/commonQuery.do'
     if old:
-        params = {'searchDate': day, 'sqlId': 'COMMON_SSE_SJ_GPSJ_CJGK_DAYCJGK_C', 'stockType': '90'}
         keys = {'1': 'SSE_MAIN_A', '2': 'SSE_MAIN_B', '48': 'SSE_STAR', '12': 'SSE_TOTAL'}
         fields = ('TX_AMOUNT_FULL', 'MKT_VALUE_FULL', 'NEGOTIABLE_VALUE_FULL', 'TX_NUM')
         date_field, type_field = 'CAL_DATE', 'PRODUCT_TYPE'
     else:
-        params = {'sqlId': 'COMMON_SSE_SJ_GPSJ_CJGK_MRGK_C', 'PRODUCT_CODE': '01,02,03,11,17',
-                  'type': 'inParams', 'SEARCH_DATE': day}
         keys = {'01': 'SSE_MAIN_A', '02': 'SSE_MAIN_B', '03': 'SSE_STAR', '17': 'SSE_TOTAL'}
         fields = ('TRADE_AMT', 'TOTAL_VALUE', 'NEGO_VALUE', 'LIST_NUM')
         date_field, type_field = 'TRADE_DATE', 'PRODUCT_CODE'
-    body, snap = get('SSE', url, params, SSE, refresh)
-    rows = {keys[row[type_field]]: pack([row.get(key) for key in fields], 10**8)
-            for row in json.loads(body)['result']
-            if row.get(type_field) in keys and row[date_field][:10].replace('-', '') == day.replace('-', '')}
+    rows = {}
+    for row in json.loads(body)['result']:
+        scope = keys.get(row.get(type_field))
+        if scope is None or row[date_field][:10].replace('-', '') != day.replace('-', ''):
+            continue
+        if scope in rows:
+            raise ValueError(f'Duplicate SSE board for {day}: {scope}')
+        rows[scope] = pack([row.get(key) for key in fields], 10**8)
     a_boards = ['SSE_MAIN_A'] + (['SSE_STAR'] if day >= '2019-07-22' else [])
     rows['SSE_A'] = join_scopes(rows, a_boards)
     if 'SSE_TOTAL' not in rows:
         rows['SSE_TOTAL'] = join_scopes(rows, a_boards + ['SSE_MAIN_B'])
-    return rows, snap
+    return rows
 
 
-def szse_daily(day, refresh):
-    endpoint = 'https://www.szse.cn/api/report/ShowReport'
-    query = {'CATALOGID': '1803_sczm', 'TABKEY': 'tab1', 'txtQueryDate': day}
-    page, _ = get('SZSE-json', endpoint + '/data', {'SHOWTYPE': 'JSON', **query}, SZSE, refresh)
+SSE_DAILY_ENDPOINT = 'https://query.sse.com.cn/commonQuery.do'
+SZSE_DAILY_ENDPOINT = 'https://www.szse.cn/api/report/ShowReport'
+BSE_DAILY_ENDPOINT = 'https://www.bse.cn/marketStatController/dailyReport.do'
+
+
+def sse_daily(day, refresh):
+    body, snap = get('SSE', SSE_DAILY_ENDPOINT, sse_daily_query(day), SSE, refresh)
+    return parse_sse_daily(body, day), snap
+
+
+def szse_daily_query(day):
+    return {'CATALOGID': '1803_sczm', 'TABKEY': 'tab1', 'txtQueryDate': day}
+
+
+def parse_szse_daily(page, body, day):
     payload = json.loads(page)
     if not isinstance(payload, list):
         raise ValueError(f'Invalid SZSE daily report for {day}')
@@ -178,14 +197,13 @@ def szse_daily(day, refresh):
         raise ValueError(f'SZSE report has no daily records for {day}')
     report = tables[0]
     meta = report['metadata']
-    if meta.get('subname') != day or meta.get('catalogid') != query['CATALOGID']:
+    if meta.get('subname') != day or meta.get('catalogid') != szse_daily_query(day)['CATALOGID']:
         raise ValueError(f'SZSE report date or category mismatch for {day}')
     fields = ('cjje', 'sjzz', 'ltsz', 'zqsl')
     if any('亿元' not in meta['cols'][field] for field in fields[:3]):
         raise ValueError(f'Unexpected SZSE JSON monetary unit for {day}')
     reference = {unescape(row['lbmc']).strip(): pack([row[key] for key in fields], 10**8)
                  for row in report['data']}
-    body, snap = get('SZSE-day-xlsx', endpoint, {'SHOWTYPE': 'xlsx', **query}, SZSE, refresh)
     with warnings.catch_warnings():
         warnings.filterwarnings('ignore', 'Workbook contains no default style')
         book = openpyxl.load_workbook(BytesIO(body), read_only=True)
@@ -207,16 +225,26 @@ def szse_daily(day, refresh):
                     shown = reference[category][metric]
                     # JSON truncates to 0.01 亿元. XLSX carries the original RMB cents.
                     unit = 1 if metric == 'listed_count' else 100_000_000
+                    if value is None and shown is None:
+                        continue
                     if value is None or shown is None or value // unit * unit != shown:
                         raise ValueError(f'SZSE XLSX/dated JSON disagree on {day} {category} {metric}')
-                rows[keys[category]] = values
+                scope = keys[category]
+                if scope in rows:
+                    raise ValueError(f'Duplicate SZSE board for {day}: {scope}')
+                rows[scope] = values
     finally:
         book.close()
     a_boards = ['SZSE_MAIN_A', 'SZSE_GEM'] + (['SZSE_SME_A'] if day < '2021-04-06' else [])
-    if not {*a_boards, 'SZSE_TOTAL', 'SZSE_MAIN_B'}.issubset(rows):
-        raise ValueError(f'SZSE report missing an applicable board on {day}')
     rows['SZSE_A'] = join_scopes(rows, a_boards)
-    return rows, snap
+    return rows
+
+
+def szse_daily(day, refresh):
+    query = szse_daily_query(day)
+    page, _ = get('SZSE-json', SZSE_DAILY_ENDPOINT + '/data', {'SHOWTYPE': 'JSON', **query}, SZSE, refresh)
+    body, snap = get('SZSE-day-xlsx', SZSE_DAILY_ENDPOINT, {'SHOWTYPE': 'xlsx', **query}, SZSE, refresh)
+    return parse_szse_daily(page, body, day), snap
 
 
 def parse_bse_daily(body, day):
@@ -235,25 +263,41 @@ def parse_bse_daily(body, day):
 
 
 def bse_daily(day, refresh, *, session=None):
-    body, snap = get('BSE', 'https://www.bse.cn/marketStatController/dailyReport.do',
+    body, snap = get('BSE', BSE_DAILY_ENDPOINT,
                      {'HQJSRQ': day.replace('-', ''), 'callback': 'marketReport'}, BSE, refresh,
                      session=session)
     return {'BSE_TOTAL': parse_bse_daily(body, day)}, snap
 
 
+def daily_scopes(exchange, day):
+    if exchange == 'BSE':
+        return ['BSE_TOTAL'] if day >= BSE_START else []
+    scopes = [exchange + '_TOTAL', exchange + '_A']
+    scopes.extend(scope for scope, (venue, _, first, last) in BOARDS.items()
+                  if venue == exchange and first <= day and (last is None or day <= last))
+    return sorted(scopes)
+
+
 def market_day(item, refresh=False):
     exchange, day = item
     providers = {'SSE': sse_daily, 'SZSE': szse_daily, 'BSE': bse_daily}
+    scopes = daily_scopes(exchange, day)
+    expected_count = len(scopes) * len(METRICS)
+    best_count = 0
+    best_rows, best_snap = {}, None
     caught = None
     for recheck in (refresh, True):
         try:
             rows, snap = providers[exchange](day, recheck)
-            if rows.get(exchange + '_TOTAL', {}).get('turnover') is not None:
+            count = sum(rows.get(scope, {}).get(metric) is not None for scope in scopes for metric in METRICS)
+            if count == expected_count:
                 return item, rows, snap, None
-            caught = '原表未返回该交易日的股票合计'
+            if count >= best_count and count > 0:
+                best_count, best_rows, best_snap = count, rows, snap
+            caught = f'交易所日报只返回 {best_count}/{expected_count} 项'
         except (requests.RequestException, ValueError, KeyError, OSError, StopIteration, BadZipFile) as exc:
             caught = str(exc).splitlines()[0][:200]
-    return item, {}, None, caught
+    return item, best_rows, best_snap, caught
 
 
 def connect_series(channel, refresh=False, *, trade_date=None):

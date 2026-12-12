@@ -12,12 +12,15 @@ test("日历跳转按北京时间识别今日；等业务日请求期间也隔�
     const show = (date: string, market?: string) => textOf(r.html(() => createElement(MemoryRouter, {
       initialEntries: [`/daily-review?date=${date}${market ? `&market=${market}` : ""}`],
     }, createElement(AiPageProvider, null, createElement(DailyReview))), {}));
-    for (const date of ["2026-12-09", "2026-12-10"]) {
+    for (const date of ["2026-12-09"]) {
       const page = show(date);
       assert.doesNotMatch(page, /历史回看模式|历史日期不适用/);
       assert.match(page, /腾讯行情快照/);
       assert.match(page, /中证500 \(000905\)/);
     }
+    const future = show("2026-12-10");
+    assert.match(future, /不能查看未来日期/);
+    assert.doesNotMatch(future, /腾讯行情快照/);
     for (const date of ["2026-12-08", "2026-12-07", "2025-06-05"]) {
       const page = show(date);
       assert.match(page, /历史回看模式/);

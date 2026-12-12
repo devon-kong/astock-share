@@ -16,12 +16,9 @@ FILES = ('calendar-unlocks.json', 'event-source-coverage.json', 'events-official
          'theme-member-verified.csv', 'raw', 'raw-objects.sqlite3', 'sina-flow-wayback', 'sina-rank-wayback', 'theme-channels')
 
 
-# Fail closed on a different database, including an old project that added a private table.
-PUBLIC_TABLES = frozenset('source_snapshot calendar_day market_scope market_daily index_definition index_daily '
-                          'connect_daily market_event event_market benchmark_close_daily stock_money_flow_daily '
-                          'market_money_flow_daily margin_flow_daily event_calendar_revision event_calendar_check '
-                          'event_calendar_meta event_calendar_entry vra_review_close vra_stock_flow '
-                          'sina_flow_observation sina_flow_check sina_flow_session sina_flow_quality'.split())
+# The script runs with scripts/ on sys.path, not necessarily the repository root.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stock_market.compact import require_public_archive
 
 
 def inventory(src):
@@ -62,8 +59,15 @@ def migrate(src, target):
     if (src / 'market.sqlite').is_symlink():
         raise ValueError('unexpected database symlink')
     def catalog_state():
-        return tuple((p.stat().st_size, p.stat().st_mtime_ns) if p.exists() else None
-                     for p in (src/'raw-objects.sqlite3', src/'raw-objects.sqlite3-wal'))
+        def state(p, *, wal=False):
+            try:
+                s = p.stat()
+            except FileNotFoundError:
+                return None
+            # SQLite may initialize empty WAL/SHM sidecars on the first read-only
+            # open; a zero-byte WAL contains no evidence and no committed frames.
+            return (s.st_size, s.st_mtime_ns) if s.st_size or not wal else None
+        return state(src/'raw-objects.sqlite3'), state(src/'raw-objects.sqlite3-wal', wal=True)
     catalog_before = catalog_state()
     before = inventory(src)
     with tempfile.TemporaryDirectory(dir=target.parent, prefix='.market-stage-') as tmp:
@@ -74,9 +78,7 @@ def migrate(src, target):
         with closing(sqlite3.connect((src/'market.sqlite').as_uri()+'?mode=ro', uri=True)) as old, closing(sqlite3.connect(data/'market.sqlite')) as new:
             version = old.execute('pragma data_version').fetchone()
             old.execute('begin')
-            tables = {r[0] for r in old.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
-            if not {'source_snapshot', 'index_daily'} <= tables <= PUBLIC_TABLES:
-                raise ValueError('unexpected archive schema; review before copying')
+            require_public_archive(old)
             original = stats(old)
             old.backup(new)
             if stats(new) != original or new.execute('pragma integrity_check').fetchall() != [('ok',)]:
@@ -96,7 +98,6 @@ def migrate(src, target):
             old.rollback()
             if inventory(src) != before or catalog_state() != catalog_before or old.execute('pragma data_version').fetchone() != version:
                 raise ValueError('source changed; retry when its writer is idle')
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from stock_market.objects import warm, verify_or_restore
         for out in warm(stage):
             hashes[out.relative_to(data).as_posix()] = sha(out)
@@ -114,6 +115,9 @@ def migrate(src, target):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
+    parser.add_argument('--destination', type=Path, default=Path(__file__).resolve().parents[1]/'.local/market')
     args = parser.parse_args()
     os.umask(0o077)
-    migrate((args.source/'data').resolve(), Path(__file__).resolve().parents[1]/'.local/market')
+    # Keep the final path component unresolved so migrate can reject symlinks.
+    target = args.destination.absolute()
+    migrate((args.source/'data').resolve(), target.parent.resolve()/target.name)

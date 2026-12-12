@@ -8,8 +8,8 @@ import sqlite3
 import exchange_calendars as calendars
 import pandas as pd
 
-from .sources import (ROOT, BSE_START, BSE_INDEX_START, BSE_INDEX_PUBLISHED, BOARDS, CHANNELS,
-                      INDEXES, METRICS, archive, atomic_bytes, connect_series, index_series, market_day)
+from .sources import (ROOT, BSE_START, BSE_INDEX_START, BSE_INDEX_PUBLISHED, BSE_BACKFILL_PROVIDER, BOARDS, CHANNELS,
+                      INDEXES, METRICS, archive, atomic_bytes, connect_series, daily_scopes, index_series, market_day)
 
 START = '2015-01-01'
 WARMUP = '2014-12-01'
@@ -137,13 +137,24 @@ def seed(db, indexes, connects, date_sets, end, limit=None):
                 backfill = index_id == '899050.BJ' and day < BSE_INDEX_PUBLISHED
                 if backfill:
                     opening = high = low = None
-                db.execute('REPLACE INTO index_daily VALUES(?,?,?,?,?,?,?,?,?)',
+                db.execute('INSERT INTO index_daily VALUES(?,?,?,?,?,?,?,?,?) '
+                           'ON CONFLICT(index_id,trade_date) DO UPDATE SET open_points=excluded.open_points, '
+                           'high_points=excluded.high_points,low_points=excluded.low_points, '
+                           'close_points=excluded.close_points,previous_close_points=excluded.previous_close_points, '
+                           'history_type=excluded.history_type,snapshot_id=excluded.snapshot_id '
+                           "WHERE excluded.history_type<>'official_backfill' OR NOT EXISTS ("
+                           'SELECT 1 FROM source_snapshot WHERE snapshot_id=index_daily.snapshot_id AND provider=?)',
                            (index_id, day, opening, high, low, close, previous_close,
-                            'official_backfill' if backfill else 'published', source_id))
+                            'official_backfill' if backfill else 'published', source_id, BSE_BACKFILL_PROVIDER))
         for values in connects.values():
             for row, record in values:
                 if (limit is None and WARMUP <= row[1] <= end) or (limit is not None and row[1] in limit):
-                    db.execute('REPLACE INTO connect_daily VALUES(?,?,?,?,?,?,?,?,?)', (*row, snapshot(db, record)))
+                    db.execute('INSERT INTO connect_daily VALUES(?,?,?,?,?,?,?,?,?) '
+                               'ON CONFLICT(channel,trade_date,product_scope,currency) DO UPDATE SET '
+                               'buy_minor=excluded.buy_minor,sell_minor=excluded.sell_minor, '
+                               'turnover_minor=excluded.turnover_minor,buy_sell_status=excluded.buy_sell_status, '
+                               "snapshot_id=excluded.snapshot_id WHERE excluded.buy_sell_status<>'missing' "
+                               "OR connect_daily.buy_sell_status<>'available'", (*row, snapshot(db, record)))
 
 
 def preceding_session(day, dates):
@@ -155,19 +166,48 @@ def preceding_session(day, dates):
     return None
 
 
-def save_market_results(db, results):
+def daily_report_scopes(db, exchange, day):
+    scopes = [row[0] for row in db.execute(
+        'SELECT scope_id FROM market_scope WHERE exchange=? AND valid_from<=?'
+        ' AND (valid_to IS NULL OR valid_to>=?) ORDER BY scope_id', (exchange, day, day))]
+    expected = daily_scopes(exchange, day)
+    if not scopes or scopes != expected:
+        raise ValueError(f'{day} {exchange} 交易所日报适用范围定义有误：{scopes} / {expected}')
+    return scopes
+
+
+def daily_report_gaps(db, exchange, day):
+    actual = {(scope, metric): (value, status, provider) for scope, metric, value, status, provider in db.execute(
+        'SELECT m.scope_id,m.metric,m.value,m.status,s.provider FROM market_daily m '
+        'JOIN market_scope r USING(scope_id) LEFT JOIN source_snapshot s USING(snapshot_id) '
+        'WHERE r.exchange=? AND m.trade_date=?', (exchange, day))}
+    gaps = []
+    providers = {exchange, 'SZSE-day-xlsx'} if exchange == 'SZSE' else {exchange}
+    for scope in daily_report_scopes(db, exchange, day):
+        for metric in METRICS:
+            row = actual.get((scope, metric))
+            if row is None:
+                issue = 'missing_row'
+            elif row[0] is None:
+                issue = 'missing_value'
+            elif row[1] not in ('observed', 'reconstructed') or row[2] not in providers:
+                issue = 'invalid_evidence'
+            else:
+                continue
+            gaps.append((scope, metric, issue))
+    return gaps
+
+
+def save_market_results(db, results, *, only=None):
     for (exchange, day), rows, record, error in results:
         source_id = snapshot(db, record) if record is not None else None
-        scopes = [row[0] for row in db.execute(
-            'SELECT scope_id FROM market_scope WHERE exchange=? AND valid_from<=?'
-            ' AND (valid_to IS NULL OR valid_to>=?)', (exchange, day, day))]
+        scopes = daily_report_scopes(db, exchange, day)
         for scope in scopes:
             for metric in METRICS:
+                if only is not None and (scope, metric) not in only:
+                    continue
                 value = rows.get(scope, {}).get(metric)
                 if value is None:
-                    if db.execute('SELECT value FROM market_daily WHERE scope_id=? AND trade_date=? AND metric=?',
-                                  (scope, day, metric)).fetchone() not in (None, (None,)):
-                        continue
                     note = error or '当前报表缺少该分项'
                     status = 'missing'
                 else:
@@ -182,24 +222,20 @@ def save_market_results(db, results):
                             note = '历史股票合计按官方原表，可能含股票回购'
                         elif day >= '2021-12-27' and abs(delta) <= (2_000_000 if metric != 'listed_count' else 0):
                             note = '官方日表或同日报表股票分项汇总，金额原表单位亿元'
-                db.execute('REPLACE INTO market_daily VALUES(?,?,?,?,?,?,?)',
+                db.execute('INSERT INTO market_daily VALUES(?,?,?,?,?,?,?) '
+                           'ON CONFLICT(scope_id,trade_date,metric) DO UPDATE SET value=excluded.value, '
+                           'status=excluded.status,snapshot_id=excluded.snapshot_id,method_note=excluded.method_note '
+                           'WHERE (excluded.value IS NOT NULL OR market_daily.value IS NULL) AND '
+                           '(market_daily.value IS NOT excluded.value OR market_daily.status IS NOT excluded.status '
+                           'OR market_daily.snapshot_id IS NOT excluded.snapshot_id '
+                           'OR market_daily.method_note IS NOT excluded.method_note)',
                            (scope, day, metric, value, status, source_id, note))
 
 
 def get_markets(db, days, workers, refresh=False, markets=MARKETS):
     targets = [(market, day) for day in sorted(days) for market in markets if market != 'BSE' or day >= BSE_START]
     if not refresh:
-        done = {(scope.removesuffix('_TOTAL'), day) for scope, day in db.execute(
-            "SELECT scope_id, trade_date FROM market_daily WHERE scope_id LIKE '%_TOTAL' "
-            "AND metric IN ('turnover','total_cap') AND value IS NOT NULL GROUP BY 1,2 HAVING COUNT(*)=2")}
-        if 'SZSE' in markets:
-            official_a = {day for day, in db.execute(
-                "SELECT trade_date FROM market_daily JOIN source_snapshot USING(snapshot_id) "
-                "WHERE scope_id='SZSE_A' AND metric IN ('turnover','total_cap') AND value IS NOT NULL "
-                "AND provider IN ('SZSE','SZSE-day-xlsx') GROUP BY trade_date HAVING COUNT(*)=2")}
-            # A factbook total alone doesn't verify the daily A-share breakdown.
-            done = {item for item in done if item[0] != 'SZSE' or item[1] in official_a}
-        targets = [target for target in targets if target not in done]
+        targets = [(market, day) for market, day in targets if daily_report_gaps(db, market, day)]
     for offset in range(0, len(targets), 150):
         batch = targets[offset:offset + 150]
         with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -235,7 +271,7 @@ def sample_values(db, directory):
     for market in MARKETS:
         scopes = [market + '_TOTAL'] + ([market + '_A'] if market != 'BSE' else [])
         for scope in scopes:
-            for metric in ('turnover', 'total_cap', 'float_cap'):
+            for metric in METRICS:
                 field = db.execute('SELECT value,snapshot_id FROM market_daily WHERE scope_id=? AND trade_date=? '
                                    'AND metric=?', (scope, SAMPLE, metric)).fetchone()
                 assert field and field[0] and field[1], (scope, metric, field)

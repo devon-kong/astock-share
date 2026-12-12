@@ -17,7 +17,7 @@ def check_identity(rec, provider, symbol):
         raise ValueError(f'{symbol} 来源标识不符')
 
 
-def audit_day(db, raw, day, evidence=None):
+def audit_day(db, raw, day, evidence=None, *, read_dated=dated_row):
     """Existing published rows only. Caller owns the transaction (also on replay)."""
     from .money_flow import CLOSE_COLUMNS, NET_COLUMNS, TOTAL_COLUMNS, VENUES, cents, close_amounts, history_amounts
 
@@ -65,7 +65,7 @@ def audit_day(db, raw, day, evidence=None):
         seen.add(symbol)
         history, sides = Snapshot(hp, hu, hr, hh, ht), Snapshot(sp, su, sr, sh, st) if sp else None
         check_identity(history, HISTORY, symbol)
-        row = dated_row(history, day)
+        row = read_dated(history, day)
         net, nets, totals = history_amounts(row)
         if data[:history_width] != [net, *nets, *totals]:
             raise ValueError(f'{day} {symbol} 已发布资金与新浪原表不符')

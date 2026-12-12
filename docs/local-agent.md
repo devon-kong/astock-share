@@ -16,6 +16,10 @@ node scripts/market.mts status
 
 `init` 不覆盖已有库。`refresh` 也会先建空库，再按交易日历选最近已收盘日（上海时间）；`market_close` 更新指数、成交、市值、市场宽度与资金，`post_disclosure` 更新融资、互联互通及日程，`all` 依次执行两组。手动和定时同用写锁；有失败返回非零，先看每个 `tasks[].status/summary` 和 `coverage` 的日期/行数，再决定是否重试。成功的子集可保留。**空库刷新不是全历史回灌**：新用户不需要旧工程，增量最多追最近一周，部分宽度、行业、历史逐股资金需要 PIT 成份与前序行情，源站拒访或晚披露会缺数；覆盖视图的行数不代表每个指标都有值。
 
+每日复盘随同步追加 `review_quality`。收盘任务查缺，盘后和盘前的披露任务还会重试。第一次及每隔七天全查，其他轮次复查最近七个自然日和停机期间。队列保存在市场根目录的 `data/.vra-sync/review-gaps.sqlite`。用 `gap` 看业务键与证据，用 `attempt` 看按日、按组的最近错误和下一次重试时间。每轮最多两个近期任务、一个历史任务，按失败次数退避，最长 48 小时。检查结果里 `waiting` 为待披露，`due` 为目标日未通过，`historical_open` 为此前未解决。存在当日到期缺口或重试异常会把检查任务标为失败。
+
+可自动重试交易所日报、分所融资、全国两融、估值和短线。近期宽度和逐股资金缺行也可重试。其余历史行情、冲突、分档、行业和事件证据须专项取证。缺少原件、来源冲突、返回空页均保留为待处理。单独做[只读全量检查](review-quality.md)可执行 `node scripts/market.mts quality --start 2014-12-01 --end YYYY-MM-DD --out .local/quality-before`。复查固定同一 `--as-of` 和范围，用新输出目录并加 `--baseline .local/quality-before`。请把示例日期换成实际最后收盘日。
+
 需要 PIT 行业分类/历史行情时，**主人按需**运行 `node scripts/market.mts pit`，成功后再 `refresh market_close`。它分段下载[固定公开发布件](https://github.com/noblechang/a-share-data/releases/tag/FREE_DATA_v0)（1,001,402,368 字节，需同卷至少约 1 GB 空间），校验精确长度及 SHA-256 `95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778`，校验通过后一次发布到 `data/raw/breadth/ashare_pit.duckdb`。已有匹配文件只校验，不联网；已有文件不匹配则拒绝覆盖。该版本里 `bars` 和 `industry` 的最后日期都是 2026-09-24。它可以给历史沪深宽度计算提供行情和证券清单，给资金归档提供历史行业分类；不含此后的当日行情、北交所完整名册或逐股资金披露。`pit` 不写 `market.sqlite`，不要把安装成功当成市场刷新成功。
 
 代码、SQL、日历静态资料来自当前工程的 `stock_market/`。默认数据在 `.local/market/data/`，含 `market.sqlite`、`raw/` 和归档。`VRA_DATA_ROOT` 改整套私有层，`VRA_MARKET_ROOT` 可只改市场层（指向含 `data/` 的**新库根**，不得指向旧工程）；API 与命令行要使用相同配置。一次性带入旧历史才用 `python3 scripts/migrate-market.py <旧市场工程>`，要求 Python 3.11+ 和目标 `.local/market` 不存在；应在源写入者空闲时运行。遇到未知表会拒绝迁移，先确认该库和列出的 `raw/` 等归档目录只含公开市场资料。SQLite 用备份 API，比较行数、日期范围与完整性；原始文件按清单逐个比 SHA-256，源变动拒绝发布。已有目标时不要删除重跑。不会搬迁账户、交易账本或旧虚拟环境。

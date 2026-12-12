@@ -15,13 +15,13 @@ import { listViews, runView, runViewAction } from "../src/views.ts";
 import { createApiServer } from "../src/api.ts";
 import { API_COOKIE } from "../src/brand.ts";
 import { assistantTools, ledgerInsertMany, repoRootFromHere, type ServiceContext } from "../src/service.ts";
-import { LegacyData, closeIdleLegacyReaders, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
+import { LegacyData, invalidateLegacyCache, closeIdleLegacyReaders, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
 import { marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
 import { applyPoolBuckets, dailyReview } from "../src/finance/legacy/review.ts";
 import { flowArchive, fundamentals, marketFlows, largeNet, key } from "../src/finance/legacy/market.ts";
 import { marketTrends } from "../src/finance/legacy/trends.ts";
 import { moneyFlow } from "../src/finance/legacy/money_flow.ts";
-import { macroCalendar } from "../src/finance/legacy/calendar.ts";
+import { calendarPreview, macroCalendar } from "../src/finance/legacy/calendar.ts";
 import { agentSnapshot } from "../src/finance/legacy/agent_snapshot.ts";
 import { FINANCE_SCHEDULE } from "../src/finance/schedule.ts";
 import { claimSync, processAlive, syncStore } from "../src/finance/legacy/sync_lock.ts";
@@ -430,13 +430,16 @@ test("incremental sync is single-flight and persists per-task results without ru
   release(ok);
   for(let i=0;i<100 && marketSyncStatus(ctx).running;i++) await delay(10);
   assert.deepEqual(calls[0]?.slice(-2),[latest,"2026-12-05"]);
-  assert.equal(calls.length,4);
+  assert.equal(calls.length,6);
+  assert.equal(calls[5]?.[1],"stock_market.review_queue");
+  assert.equal(calls[4]?.[2],"--day");
+  assert.ok(calls[4]?.includes("--replay-snapshots"));
   const after=marketSyncStatus(ctx);
   assert.equal(after.running,false);
   assert.equal(after.last_run_at,now.toISOString());
   assert.match(after.last_error ?? "",/宽度/);
   assert.equal(after.last_ok_at,null);
-  assert.deepEqual(after.tasks.map(x=>x.status),["ok","failed","ok","ok"]);
+  assert.deepEqual(after.tasks.map(x=>x.status),["ok","failed","ok","ok","ok","ok"]);
   assert.deepEqual(fs.readdirSync(path.join(root,"data/.vra-sync")),["market.sqlite.state.sqlite"]);
   assert.deepEqual(fs.readdirSync(ctx.dataRoot),["fixture"]);
 
@@ -457,7 +460,7 @@ test("incremental sync is single-flight and persists per-task results without ru
   for(let i=0;i<100 && marketSyncStatus(ctx).running;i++) await delay(10);
   assert.equal(calls.length,1);
   assert.equal(marketSyncStatus(ctx).last_ok_at,lastOk);
-  assert.deepEqual(marketSyncStatus(ctx).tasks.map(x=>x.status),["skipped","skipped","skipped","skipped"]);
+  assert.deepEqual(marketSyncStatus(ctx).tasks.map(x=>x.status),["skipped","skipped","skipped","skipped","skipped","skipped"]);
   assert.deepEqual(fs.readdirSync(path.join(root,"data/.vra-sync")),["market.sqlite.state.sqlite"]);
   assert.deepEqual(fs.readdirSync(ctx.dataRoot),["fixture"]);
 });
@@ -663,6 +666,74 @@ test("calendar PIT returns only revisions and unlock snapshots visible on the cu
   assert.equal(macroCalendar(ctx,{month:"2025-06",pit_day:"2025-06-08"}).unlock_banner.amount_yi,50);
 });
 
+test("calendar preview materializes only day candidates plus linked revision histories and matches full PIT", t=>{
+  const ctx=context(t), root=path.join(ctx.dataRoot,"fixture"); useRoot(t,root);
+  fs.mkdirSync(path.join(root,"data"),{recursive:true});
+  const db=new DatabaseSync(path.join(root,"data/market.sqlite"));
+  db.exec(`CREATE TABLE event_calendar_entry(event_key TEXT PRIMARY KEY,event_group,calendar_date,kind,issuer,content);
+    CREATE TABLE event_calendar_revision(event_key,observed,known_day,source,payload,PRIMARY KEY(event_key,observed));
+    CREATE TABLE event_calendar_meta(key,value); CREATE TABLE event_calendar_check(source,checked,note);`);
+  const e=db.prepare("INSERT INTO event_calendar_entry VALUES(?,?,?,?,?,?)"), r=db.prepare("INSERT INTO event_calendar_revision VALUES(?,?,?,?,?)");
+  const day="2025-06-05", other="2025-07-15";
+  const payload=(title:string, date=day, extra:Record<string,unknown>={})=>JSON.stringify({day:date,title,country:"中国",known:day,time:"10:00",url:"https://example.org/event",...extra});
+  db.exec("BEGIN");
+  for(let i=0;i<1000;i++) {const key=`unrelated-${i}`; e.run(key,"",other,"","",payload(key,other));r.run(key,"2025-06-01T01:00:00Z","2025-06-01","fixture",payload(key,other));}
+  e.run("moved","",other,"","",payload("moved later",other));
+  r.run("moved","2025-06-04T01:00:00Z","2025-06-04","fixture",payload("original day"));
+  r.run("moved","2025-06-06T01:00:00Z","2025-06-06","fixture",payload("moved later",other));
+  r.run("revision-only","2025-06-04T01:00:00Z","2025-06-04","fixture",payload("revision only"));
+  e.run("entry-only","",day,"","",JSON.stringify({title:"entry fallback date",known:day,time:"09:00"}));
+  r.run("superseded","2025-06-04T01:00:00Z","2025-06-04","fixture",payload("must hide",day,{linked:"replacement"}));
+  r.run("replacement","2025-06-04T02:00:00Z","2025-06-04","fixture",payload("other day replacement",other));
+  r.run("not-yet-superseded","2025-06-04T01:00:00Z","2025-06-04","fixture",payload("still visible",day,{linked:"future-replacement"}));
+  r.run("future-replacement","2025-06-06T01:00:00Z","2025-06-06","fixture",payload("future replacement",other));
+  e.run("invalid","",other,"","","malformed json");
+  db.exec("COMMIT");db.close();
+  const full=macroCalendar(ctx,{month:"2025-06",pit_day:day}).month_days[day] ?? [];
+  assert.equal(full.length,4); assert.ok(full.some(x=>x.title==="original day"));
+  assert.ok(!full.some(x=>x.title==="must hide")); assert.ok(full.some(x=>x.title==="still visible"));
+  const d=new LegacyData(ctx);let rows=0;
+  const original=d.all.bind(d);d.all=(...args)=>{const out=original(...args);if(args[0].includes("event_calendar_"))rows+=out.length;return out;};
+  try {
+    assert.deepEqual(calendarPreview(d,day),{calendar_day_count:full.length,calendar_top3:full.slice(0,3).map(({event_key,title,country,topic,time,status,url})=>({event_key,title,country,topic,time,status,url}))});
+    assert.ok(rows<50,`preview materialized ${rows} rows for one day`);
+    // Reuse the open reader after a WAL commit: a date unrelated in the first
+    // request becomes a candidate, and an external linked revision becomes
+    // visible. A TTL-only preview cache would miss both changes.
+    const writer=new DatabaseSync(d.paths.sqlite);writer.exec("PRAGMA journal_mode=WAL");
+    writer.prepare("INSERT INTO event_calendar_revision VALUES(?,?,?,?,?)").run("unrelated-1","2025-06-05T03:00:00Z",day,"fixture",payload("moved onto day"));
+    writer.prepare("INSERT INTO event_calendar_revision VALUES(?,?,?,?,?)").run("future-replacement","2025-06-04T02:00:00Z","2025-06-04","fixture",payload("visible replacement",other));
+    writer.close();
+    const revised=macroCalendar(ctx,{month:"2025-06",pit_day:day}).month_days[day] ?? [];
+    assert.ok(revised.some(x=>x.title==="moved onto day")); assert.ok(!revised.some(x=>x.title==="still visible"));
+    assert.deepEqual(calendarPreview(d,day),{calendar_day_count:revised.length,calendar_top3:revised.slice(0,3).map(({event_key,title,country,topic,time,status,url})=>({event_key,title,country,topic,time,status,url}))});
+  } finally {d.close();}
+  // Replace the database inode after closing the reader. Candidate keys and
+  // detailed rows must not be reused across the replacement.
+  closeIdleLegacyReaders();
+  const file=d.paths.sqlite, next=file+".next";
+  const checkpoint=new DatabaseSync(file);checkpoint.exec("PRAGMA wal_checkpoint(TRUNCATE)");checkpoint.close();
+  fs.copyFileSync(file,next);const replacement=new DatabaseSync(next);
+  replacement.prepare("DELETE FROM event_calendar_revision WHERE event_key=?").run("moved");
+  replacement.exec("PRAGMA wal_checkpoint(TRUNCATE)");replacement.close();fs.renameSync(next,file);
+  const reopened=new LegacyData(ctx);
+  try {assert.equal(calendarPreview(reopened,day).calendar_day_count,3);} finally {reopened.close();}
+});
+
+test("daily review structure fallback reuses the wider request fundamentals instead of querying width again", async t=>{
+  const {ctx}=fixture(t,"unused");
+  const original=LegacyData.prototype.all;let widthCalls=0;
+  LegacyData.prototype.all=function(...args) {
+    if(args[2]==="行情宽度") widthCalls++;
+    return original.apply(this,args);
+  };
+  try {
+    const result=await dailyReview(ctx,{date:"2026-12-04"});
+    assert.equal(result.meta.resolved_date,"2026-12-04");
+    assert.equal(widthCalls,1,"fallback asked for a second overlapping width view");
+  } finally {LegacyData.prototype.all=original;}
+});
+
 test("snapshot HTTP requires direct loopback Bearer and is not a built-in tool",async t=>{
   const ctx=context(t);
   useRoot(t,path.join(ctx.dataRoot,"absent"));
@@ -773,7 +844,7 @@ test("已审计逐股归档只补历史缺口：宽度、行业五日和成交�
         quality.run(day,scope,count,0,0,0,0,0,1,"2025-06-10T00:00:00Z");
     }
     db.prepare("INSERT INTO vra_review_close VALUES(?,?,?)").run("2025-06-09","shortline_facts",JSON.stringify({
-      limit_up:53,limit_down:7,broken:21,broken_rate:0.284,highest_board:5,boards:{1:38,2:10,3:3,4:1,5:1},
+      date:"2025-06-09",limit_up:53,limit_down:7,broken:21,broken_rate:0.284,highest_board:5,boards:{1:38,2:10,3:3,4:1,5:1},
       promotion_base:95,promotion_promoted:10,promotion_rate:0.105,money_effect_sample:108,
       money_effect_median_ret:-0.56,deep_loss5:12,dragon_rows:69,dragon_stocks:59,fetched_at:"2025-06-09T15:40:00+08:00",
     }));
@@ -797,7 +868,7 @@ test("已审计逐股归档只补历史缺口：宽度、行业五日和成交�
   assert.equal(review.history_flows.net_outflow.length, 0, "单向上涨市场不能把最小的正流入列为流出");
   assert.match(review.industry_perf.note, /未分类 1 只/);
   assert.equal(review.history_flows.buckets.length, 23);
-  assert.equal(review.history_flows.buckets.find(x => x.key === 11)!.count, 0);
+  assert.equal(review.history_flows.buckets.find(x => x.key === 11)!.count, null);
   assert.equal(review.history_flows.bucket_covered, 13);
   assert.equal(review.history_flows.limit_pool_available, true);
   assert.equal(review.history_flows.bucket_exclusive, false);
@@ -809,6 +880,16 @@ test("已审计逐股归档只补历史缺口：宽度、行业五日和成交�
   assert.equal(review.shortline_history.dragon_stocks, 59);
   assert.deepEqual(review.shortline_history.boards.map(x => [x.board, x.count]), [[1,38],[2,10],[3,3],[4,1],[5,1]]);
   assert.equal(review.meta.gaps.some(g => /本地 PIT/.test(g)), true);
+  const structureDir = path.join(path.dirname(sqlite), "raw/daily-structure");
+  fs.mkdirSync(structureDir, {recursive:true});
+  const singleDayFile = path.join(structureDir, "2025-06-09.json");
+  fs.writeFileSync(singleDayFile, JSON.stringify({windows:{"2025-06-09":{sectors:[["测试行业",12,9,100]]}}}));
+  const singleDay = await dailyReview(ctx, {date:"2025-06-09",market:"ALL"});
+  assert.equal(singleDay.industry_perf.day_top[0]?.ew_day_pct, 9);
+  assert.equal(singleDay.industry_perf.cum5_top[0]?.ew_5d_pct, review.industry_perf.cum5_top[0]?.ew_5d_pct);
+  assert.match(singleDay.industry_perf.note, /连续五个交易日/);
+  fs.unlinkSync(singleDayFile);
+  invalidateLegacyCache();
   const partialDb = new DatabaseSync(sqlite);
   partialDb.exec("DELETE FROM sina_flow_quality WHERE trade_date='2025-06-04'");
   partialDb.close();
@@ -920,4 +1001,135 @@ test("含 ALL_A 的 flow_day 按三所严格校验且命中不扫逐股；单日
   console.log("BOTH_DEBUG", [...both.keys()], [...both.entries()].map(([k,v])=>[k,[...v.breadth.keys()]]));
   assert.equal(both.get(day)!.breadth.get("SSE_A")!.covered, 2, "cached day survives");
   assert.equal(both.get(other)!.breadth.get("SSE_A")!.covered, 2, "missing day falls back per-day");
+});
+
+test("每日复盘请求意图与上海日一致，历史模块不受库尾追加影响", async t => {
+  const {ctx,sqlite}=fixture(t,"#!/bin/sh\nexit 0\n");
+  t.mock.timers.enable({apis:["Date"],now:new Date("2026-12-11T02:00:00Z")});
+  const sql=new DatabaseSync(sqlite);
+  sql.exec(`DELETE FROM calendar_day; DELETE FROM index_daily;
+    ALTER TABLE index_daily ADD open_points; ALTER TABLE index_daily ADD high_points;
+    ALTER TABLE index_daily ADD low_points; ALTER TABLE index_daily ADD close_points;
+    ALTER TABLE index_daily ADD previous_close_points;
+    CREATE TABLE vra_review_close(trade_date,kind,payload,PRIMARY KEY(trade_date,kind));
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+        super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+    CREATE TABLE sina_flow_quality(trade_date,scope_id,traded_count,price_differences,tencent_compared,tencent_differences,
+        same_day_sides,side_amount_differences,valuation_snapshot_id,source_through);`);
+  const insert=sql.prepare("INSERT INTO index_daily VALUES('000001.SH',?,10,12,9,11,10)");
+  const calendar=sql.prepare("INSERT INTO calendar_day VALUES('SSE',?,'full')");
+  const session=(day:string)=>{calendar.run(day);insert.run(day);};
+  const facts=sql.prepare("INSERT INTO vra_review_close VALUES(?,'shortline_facts',?)");
+  const days=["2026-12-04","2026-12-07","2026-12-08","2026-12-09"];
+  const withoutNav=(r:Awaited<ReturnType<typeof dailyReview>>)=>{
+    const {calendar_nav,meta,...modules}=r;
+    const {db_latest_day,...rest}=meta;
+    return {...modules,meta:rest};
+  };
+  session(days[0]!);
+  for(const [i,day] of days.slice(0,-1).entries()) {
+    facts.run(day,JSON.stringify({date:day,limit_up:i===0?0:5,limit_down:i===0?0:null,
+      highest_board:i===0?0:2,boards:i===0?{}:{1:3,2:2},dragon_rows:i===0?0:6,dragon_stocks:i===0?0:null}));
+    if(i>0) {
+      sql.prepare("INSERT INTO stock_money_flow_daily VALUES(?, 'sh600001','SSE_A','SSE_A','测试',0,0,0,100,100,100,100,0)").run(day);
+      sql.prepare("INSERT INTO sina_flow_quality VALUES(?, 'SSE_A',1,0,0,0,0,0,1,?)").run(day,day);
+    }
+    const markets=["ALL","SSE","SZSE","BSE"];
+    const before=await Promise.all(markets.map(market=>dailyReview(ctx,{date:day,market})));
+    const tail=before[0]!;
+    assert.equal(tail.meta.is_historical,true);
+    assert.equal(tail.meta.db_latest_day,day);
+    assert.equal(tail.shortline_history.limit_up,i===0?0:5);
+    assert.equal(tail.shortline_history.dragon_rows,i===0?0:6);
+    assert.equal(tail.history_flows.available,i>0);
+    assert.equal(tail.history_flows.buckets.find(b=>b.key===0)?.count,i>0?1:null);
+    assert.equal(tail.history_flows.buckets.find(b=>b.key===1)?.count,i>0?0:null);
+    assert.equal(tail.shortline_history.boards_complete,true);
+    assert.equal(tail.trend_indices.rows.find(r=>r.code==="000001.SH")?.close,11);
+    const sse=before[1]!;
+    assert.equal(sse.shortline_history.limit_up,null);
+    assert.equal(sse.shortline_history.dragon_rows,null);
+    session(days[i+1]!);
+    for(const [j,market] of markets.entries()) {
+      const after=await dailyReview(ctx,{date:day,market});
+      assert.deepEqual(withoutNav(after),withoutNav(before[j]!));
+    }
+  }
+  const weekend=await dailyReview(ctx,{date:"2026-12-06"});
+  assert.equal(weekend.meta.resolved_date,"2026-12-04");
+  assert.equal(weekend.meta.is_historical,true);
+  assert.equal(weekend.shortline_history.limit_up,0);
+  const missing=await dailyReview(ctx,{date:"2026-12-09"});
+  assert.equal(missing.shortline_history.available,false);
+  const lag=await dailyReview(ctx,{date:"2026-12-10"});
+  assert.equal(lag.meta.is_historical,true);
+  assert.equal(lag.meta.resolved_date,"2026-12-09");
+  for(const date of [undefined,"2026-12-11"]) {
+    const live=await dailyReview(ctx,date?{date}:{});
+    assert.equal(live.meta.is_historical,false);
+    assert.equal(live.trend_indices.rows.length,0);
+  }
+  await assert.rejects(dailyReview(ctx,{date:"2026-12-12"}),/未来/);
+  sql.close();
+});
+
+test("普通市场同步入口重放现有收盘快照并去重，无需手工指定回补日", async t=>{
+  const {ctx,sqlite}=fixture(t,"#!/bin/sh\nexit 0\n");
+  const snapshots=path.join(ctx.dataRoot,"snapshots");
+  fs.mkdirSync(snapshots);
+  for(const day of ["2026-12-04","2026-12-07"]) {
+    const fields: Record<string, [string,number][]> = {
+      cn_shortline_daily:[["limit_up_count",1],["ladder_highest",1],["promotion_base",0],["promotion_promoted",0],["loss_deep5_count",0],["money_effect_sample",1],["money_effect_median_ret",0]],
+      em_limit_up_sentiment:[["limit_up_count",1],["limit_down_count",0],["break_board_count",0]],
+      em_zt_pool:[["limit_up_pool_count",1],["pool_limit_days",1]],
+      em_yzt_pool:[["yesterday_limit_up_pool_count",1],["pool_change_pct",0]],
+      em_daily_dragon_tiger:[["dragon_tiger_market_count",0],["dragon_tiger_market_stocks",0]],
+    };
+    fs.mkdirSync(path.join(snapshots,"raw"),{recursive:true});
+    for(const [script,values] of Object.entries(fields)) {
+      const raw_ref = "raw/"+script+"-"+day+".json";
+      fs.writeFileSync(path.join(snapshots,raw_ref),JSON.stringify({day,values}));
+      fs.writeFileSync(path.join(snapshots,script+"-"+day+".json"),JSON.stringify({
+        payload:{envelope:{script,status:"ok",fetched_at:day+"T16:00:00+08:00",extra:{date:day},evidence:values.map(([field,value])=>({field,value,period:day,raw_ref}))}},
+      }));
+    }
+  }
+  const calls: string[]=[];
+  const runner:typeof import("../src/finance/legacy/db.ts").runProcess=async (_file,args,opts)=>{
+    if(args[1]!=="stock_market.review_facts") return {code:0,stdout:"mock unrelated sync",stderr:"",timedOut:false};
+    const run=spawnSync(path.join(repoRoot,"runtime/python/bin/python3"),args,{cwd:repoRoot,env:opts.env,encoding:"utf8"});
+    calls.push(run.stdout);
+    return {code:run.status,stdout:run.stdout,stderr:run.stderr,timedOut:false};
+  };
+  for(let round=0;round<2;round++) {
+    assert.equal(triggerMarketSync(ctx,"market_close",{runner,now:new Date("2026-12-07T08:00:00Z"),scheduledDay:latest}).accepted,true);
+    await until(()=>!marketSyncStatus(ctx).running,"sync did not conclude");
+    const result=JSON.parse(calls[round]!);
+    assert.equal(result.replay.written,round===0?2:0);
+    assert.deepEqual(result.rolling.attempted,[]);
+  }
+  const db=new DatabaseSync(sqlite);
+  assert.equal(db.prepare("SELECT count(*) n FROM vra_review_close WHERE kind='shortline_facts'").get()?.n,2);
+  db.close();
+});
+
+test("historical Sina-history-roster flowQualityNote uses independent roster wording instead of Eastmoney", async t => {
+  const {ctx,sqlite}=fixture(t,"unused");
+  const db=new DatabaseSync(sqlite);
+  db.exec(`INSERT INTO index_daily VALUES ('000001.SH','2026-12-07');
+    CREATE TABLE source_snapshot(snapshot_id INTEGER PRIMARY KEY, provider TEXT);
+    INSERT INTO source_snapshot VALUES (99,'Sina-history-roster');
+    CREATE TABLE market_money_flow_daily(trade_date,dimension,scope_id,net_minor,super_net_minor,large_net_minor);
+    INSERT INTO market_money_flow_daily VALUES ('2026-12-07','market','SSE_A',300,100,200);
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+      super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+    INSERT INTO stock_money_flow_daily VALUES ('2026-12-07','sh600001','SSE_A','SSE_MAIN_A','银行',300,100,200,900,900,0,0,2.5);
+    CREATE TABLE sina_flow_quality(trade_date,scope_id,traded_count,price_differences,tencent_compared,tencent_differences,
+      same_day_sides,side_amount_differences,valuation_snapshot_id,source_through);
+    INSERT INTO sina_flow_quality VALUES ('2026-12-07','SSE_A',10,4,0,0,0,0,99,'2026-12-12T00:00:00Z');`);
+  db.close();
+  const res=await moneyFlow(ctx,{date:'2026-12-07',market:'SSE',industry:'银行'});
+  const note=res.plain_summary.source_note ?? '';
+  assert.match(note,/以独立历史名册为准.*4\/10.*与独立收盘价不同.*日内高低区间核验/);
+  assert.doesNotMatch(note,/东财/);
 });

@@ -6,8 +6,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 
 from stock_market.national_index import load_cni
-from stock_market.pipeline import calendar_dates, connect_db, get_markets, preceding_session, seed
-from stock_market.sources import CHANNELS, INDEXES, ROOT, get, index_series
+from stock_market.pipeline import (MARKETS, calendar_dates, connect_db, daily_report_gaps,
+                                   get_markets, preceding_session, seed)
+from stock_market.sources import BSE_START, CHANNELS, INDEXES, ROOT, get, index_series
 
 
 def fetch_index(index_id, start, end, sessions, anchor):
@@ -73,14 +74,13 @@ def main(end, start):
                     issues.append(f'{code} 日线未归档 ({exc})')
         # seed expects an entry per Connect channel, including when no disclosures are ingested.
         seed(db, indices, {channel: [] for channel in CHANNELS}, cal, end, days)
-        get_markets(db, days, 4, True)
+        get_markets(db, days, 4)
         for day in sorted(days):
-            for scope in ('SSE_A', 'SZSE_A', 'BSE_TOTAL'):
-                count, = db.execute("SELECT count(*) FROM market_daily WHERE trade_date=? AND scope_id=? "
-                                    "AND metric IN ('turnover','total_cap','float_cap') AND value IS NOT NULL",
-                                    (day, scope)).fetchone()
-                if count != 3:
-                    issues.append(f'{day} {scope} 成交额或市值未齐')
+            for exchange in MARKETS:
+                if exchange == 'BSE' and day < BSE_START:
+                    continue
+                for scope, metric, issue in daily_report_gaps(db, exchange, day):
+                    issues.append(f'{day} {scope} {metric} {issue}')
         load_cni(db, end, True, start=start)
     if issues:
         raise ValueError('；'.join(issues))

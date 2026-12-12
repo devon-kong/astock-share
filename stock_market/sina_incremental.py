@@ -38,13 +38,15 @@ def initialize(db):
 def pending_sessions(db, start):
     """Find unfinished attempts plus holes inside the already archived interval."""
     if available(db, 'market_money_flow_daily'):
-        db.execute('''INSERT OR IGNORE INTO sina_flow_session(trade_date)
+        skip_history = ("AND NOT EXISTS(SELECT 1 FROM free_flow_coverage WHERE trade_date=day)"
+                        if available(db, "free_flow_coverage") else "")
+        db.execute(f'''INSERT OR IGNORE INTO sina_flow_session(trade_date)
             SELECT day FROM calendar_day WHERE calendar_code='SSE' AND session IN ('full','half')
             AND day BETWEEN (SELECT min(trade_date) FROM market_money_flow_daily WHERE dimension='market')
                         AND (SELECT max(trade_date) FROM market_money_flow_daily WHERE dimension='market')
             AND day < ? AND (SELECT count(*) FROM market_money_flow_daily
                 WHERE trade_date=day AND dimension='market'
-                AND scope_id IN ('SSE_A','SZSE_A','BSE_TOTAL'))<>3''',(start,))
+                AND scope_id IN ('SSE_A','SZSE_A','BSE_TOTAL'))<>CASE WHEN day<'2021-11-15' THEN 2 ELSE 3 END {skip_history}''',(start,))
     return [d for d, in db.execute('SELECT trade_date FROM sina_flow_session WHERE (completed=0 OR retry_for IS NOT NULL) '
                                    'AND trade_date<? ORDER BY last_attempt,trade_date LIMIT 3',(start,))]
 
@@ -83,7 +85,7 @@ def universe_evidence(db, raw, day, *, acquire=False):
                 ('valuations','RPT_VALUEANALYSIS_DET','national-breadth-valuations',f"(TRADE_DATE='{day}')",6000),
                 ('ipos','RPTA_APP_IPOAPPLY','national-breadth-ipo',f"(LISTING_DATE='{day}')",500),
                 ('suspensions','RPT_CUSTOM_SUSPEND_DATA_INTERFACE','national-breadth-suspensions',
-                 f'''(MARKET="全部")(DATETIME='{day}')''',100),
+                 f'''(MARKET="全部")(DATETIME='{day}')''',6000),
             ]:
                 params = dict(reportName=name, columns='ALL', filter=filters, pageSize=size)
                 if key == 'valuations':

@@ -59,7 +59,7 @@ test("收盘保存入口把两个交易日压缩成事实，旧包/不完整包�
     blocks: [
       { id: "sentiment", title: "情绪", status: "ok", envelope: ev({ limit_up_count: 53, break_board_count: 21, limit_down_count: 7 }, day) },
       { id: "zt_pool", title: "涨停池", status: "ok", envelope: { evidence: [{ field: "limit_up_pool_count", value: 53, period: day }, ...Array.from({ length: 53 }, () => ({ field: "pool_limit_days", value: 1, period: day }))], extra: { date: day } } },
-      { id: "yzt", title: "昨日涨停", status: "ok", envelope: { evidence: [{ field: "yesterday_limit_up_pool_count", value: 108, period: day }, { field: "pool_change_pct", value: 1.2, period: day }, { field: "pool_change_pct", value: 0.4, period: day }] } },
+      { id: "yzt", title: "昨日涨停", status: "ok", envelope: { evidence: [{ field: "yesterday_limit_up_pool_count", value: 2, period: day }, { field: "pool_change_pct", value: 1.2, period: day }, { field: "pool_change_pct", value: 0.4, period: day }] } },
       ...(dragon ? [{ id: "dragon", title: "龙虎榜", status: "ok" as const, envelope: ev({ dragon_tiger_market_count: 69, dragon_tiger_market_stocks: 59 }, day) }] : []),
     ],
     oldest_fetched_at: null, mixed_ages: false,
@@ -82,6 +82,21 @@ test("收盘保存入口把两个交易日压缩成事实，旧包/不完整包�
   const flowRows = db3.prepare("SELECT trade_date FROM vra_review_close WHERE kind='flow_day' ORDER BY trade_date").all() as { trade_date: string }[];
   db3.close();
   assert.deepEqual(flowRows.map(r => r.trade_date), ["2026-12-09", "2026-12-10"]);
+  const day = "2026-12-11";
+  const mixed = page(day);
+  mixed.blocks = mixed.blocks.map(b => b.id === "sentiment" ? {...b,status:"failed"}
+    : b.id === "zt_pool" ? {...b,envelope:{...b.envelope,extra:{date:"2026-12-10"}}}
+    : b.id === "dragon" ? {...b,envelope:ev({dragon_tiger_market_count:0,dragon_tiger_market_stocks:0},day)}
+    : b);
+  saveReviewClose(ctx,mixed,at(day+"T15:40:00"));
+  await waitForCloseFacts();
+  const db4 = new DatabaseSync(path.join(marketRoot,"data","market.sqlite"));
+  const independent = JSON.parse(String(db4.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day)?.payload));
+  db4.close();
+  assert.equal(independent.limit_up,null);
+  assert.equal(independent.dragon_rows,0);
+  assert.equal(independent.money_effect_avg_ret,0.8);
+
 });
 
 test("事实写入失败保留按日输入并在下一交易日收盘重试", async t => {
@@ -225,4 +240,42 @@ test("同日已有任务在途时新包入持久队列，完成后处理最新�
   const row = db2.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day) as { payload?: string } | undefined;
   db2.close();
   assert.equal(JSON.parse(row!.payload!).limit_up, 2);
+});
+
+test("较晚同日龙虎榜须与原件及归档计数相符，早期收盘包保持不变", async t => {
+  const { withLateDragon } = await import("../src/finance/review_snapshot.ts");
+  const { DatabaseSync } = await import("node:sqlite");
+  const dataRoot=fs.mkdtempSync(path.join(os.tmpdir(),"late-dragon-"));
+  const prior=process.env.VRA_MARKET_ROOT;
+  const root=path.join(dataRoot,"market");
+  process.env.VRA_MARKET_ROOT=root;
+  t.after(()=>{
+    if (prior===undefined) delete process.env.VRA_MARKET_ROOT; else process.env.VRA_MARKET_ROOT=prior;
+    fs.rmSync(dataRoot,{recursive:true,force:true});
+  });
+  const ctx:ServiceContext={dataRoot,repoRoot:dataRoot,python:"python3",node:process.execPath};
+  const day="2026-12-11", time=(hour:string)=>new Date(day+"T"+hour+":00+08:00");
+  const prefix="raw/shortline-sync/"+day;
+  const dir=path.join(root,"data",prefix);
+  for(const child of ["raw","fetch"]) fs.mkdirSync(path.join(dir,child),{recursive:true});
+  const db=new DatabaseSync(path.join(root,"data/market.sqlite"));
+  db.exec("CREATE TABLE vra_review_close(trade_date TEXT, kind TEXT, payload TEXT)");
+  db.prepare("INSERT INTO vra_review_close VALUES (?,'shortline_facts',?)").run(day,JSON.stringify({
+    date:day,dragon_detail_available:true,dragon_detail_pointer:prefix+"/raw/d.json",dragon_rows:1,dragon_stocks:1,
+  }));
+  db.close();
+  const saved={day,version:1 as const,saved_at:time("15:40").toISOString(),page:{
+    query:"review",title:"",intent:"",context:{review_date:day},oldest_fetched_at:null,mixed_ages:false,
+    blocks:[{id:"dragon",title:"龙虎榜",status:"partial" as const}]}};
+  const evidence=["count","stocks"].map(k=>({field:"dragon_tiger_market_"+k,period:day,value:1,raw_ref:"raw/d.json"}));
+  fs.writeFileSync(path.join(dir,"fetch/em_daily_dragon_tiger.json"),JSON.stringify({
+    script:"em_daily_dragon_tiger",status:"ok",fetched_at:time("17:51").toISOString(),evidence}));
+  const original=(date:string)=>fs.writeFileSync(path.join(dir,"raw/d.json"),JSON.stringify({
+    success:true,result:{count:1,pages:1,data:[{TRADE_DATE:date,TRADE_ID:"id",SECURITY_CODE:"600000"}]}}));
+  original(day);
+  assert.equal(withLateDragon(ctx,saved,time("16:00")),saved.page);
+  assert.equal(withLateDragon(ctx,saved,time("18:00")).blocks[0]?.status,"ok");
+  assert.equal(saved.page.blocks[0]?.status,"partial");
+  original("2026-12-10");
+  assert.equal(withLateDragon(ctx,saved,time("18:00")),saved.page);
 });

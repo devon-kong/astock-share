@@ -13,7 +13,8 @@ from decimal import Decimal
 from statistics import median
 
 import requests
-from stock_market.daily_breadth import API, SCOPE, official_anchors, prices, read_record, report_rows, tencent_quotes
+from stock_market.daily_breadth import (API, DIRECTORY as BREADTH_DIRECTORY, SCOPE, collect as collect_breadth,
+                                        official_anchors, prices, read_record, report_rows, tencent_quotes)
 from stock_market.daily_structure import style_returns
 from stock_market.money_flow import BUCKETS, board_for, cents, close_amounts, industries
 from stock_market.national_breadth_source import full_day_suspensions
@@ -33,7 +34,9 @@ def publish(db, day, kind, payload):
     with db:
         db.execute('CREATE TABLE IF NOT EXISTS vra_review_close (trade_date TEXT, kind TEXT, payload TEXT, '
                    'PRIMARY KEY(trade_date,kind)) WITHOUT ROWID')
-        db.execute('INSERT OR REPLACE INTO vra_review_close VALUES (?,?,?)', (day, kind, json.dumps(payload)))
+        db.execute('INSERT INTO vra_review_close VALUES (?,?,?) ON CONFLICT (trade_date,kind) DO UPDATE SET '
+                   'payload=excluded.payload WHERE vra_review_close.payload IS NOT excluded.payload',
+                   (day, kind, json.dumps(payload)))
 
 
 def report(name, params, provider):
@@ -79,6 +82,18 @@ def sample(db, day):
 
 
 def distribution(db, day):
+    if (BREADTH_DIRECTORY/(day+'.json')).is_file():
+        result = collect_breadth(db, day)
+        breadth = {}
+        for exchange in ('SSE', 'SZSE'):
+            counts = result['by_scope'][exchange+'_A']
+            stats = result['return_distribution'][exchange+'_A']
+            breadth[exchange] = dict(up=counts['up_count'], down=counts['down_count'], flat=counts['flat_count'],
+                                     covered=stats['comparable'], listed=counts['listed_count'],
+                                     median=float(stats['median_pct']), above3=stats['above3'], below3=stats['below3'])
+        breadth['combinedMedian'] = float(result['return_distribution']['SHSZ_A']['median_pct'])
+        publish(db, day, 'breadth', breadth)
+        return
     rows = sample(db, day)['stocks']
     by = {scope:[Decimal(rate) for code, (_,rate,_) in rows.items() if code.endswith(suffix) and rate is not None]
           for scope,suffix in [('SSE','.SH'),('SZSE','.SZ')]}

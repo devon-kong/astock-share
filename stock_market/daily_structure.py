@@ -9,11 +9,15 @@ import json
 import sqlite3
 from statistics import median
 import warnings
+from pathlib import Path
 
 import openpyxl
 
-from .daily_breadth import DIRECTORY as BREADTH_DIR, prices, read_record, tencent_quotes
+from .daily_breadth import (DIRECTORY as BREADTH_DIR, analyze, official_anchors, prices, read_record,
+                            shanghai_block_amount, tencent_quotes)
+from .exchange_replay import read_capture
 from .hs_breadth_source import MANIFEST, SZSE_HEADER, number
+from .objects import lookup, write_capture
 from .sources import ROOT, atomic_bytes, get
 
 DIRECTORY = ROOT / 'data/raw/daily-structure'
@@ -31,14 +35,25 @@ def local_record(path):
     return {'path': str(path.relative_to(ROOT)), 'digest': sha256(path.read_bytes()).hexdigest()}
 
 
-def industry_rosters(start, end):
+def industry_rosters(start, end, archive=None):
     rosters, sources = {}, []
-    paths = sorted(INDUSTRY.glob('*.ref'))
+    directory = INDUSTRY if archive is None else archive/INDUSTRY.relative_to(ROOT)
+    paths = sorted(directory.glob('*.ref'))
     preceding = [p for p in paths if p.stem <= start]
     if not preceding:
         raise ValueError(f'缺少 {start} 可用的行业分类')
     for path in [preceding[-1]] + [p for p in paths if start < p.stem <= end]:
         record = json.loads(path.read_bytes())
+        if archive is not None:
+            body = lookup(archive, record['path'])
+            if sha256(body).hexdigest() != record['digest']:
+                raise ValueError(f'行业原件摘要不符 {path}')
+            write_capture(ROOT, ROOT/record['path'], body, None, b'')
+            target = INDUSTRY/path.name
+            if not target.is_file():
+                atomic_bytes(target, path.read_bytes())
+            elif target.read_bytes() != path.read_bytes():
+                raise ValueError(f'同日行业来源原件冲突 {path}')
         payload = json.loads(gzip.decompress(read_record(record)))
         if payload['date'] != path.stem or payload['fields'] != [
                 'updateDate', 'code', 'code_name', 'industry', 'industryClassification']:
@@ -113,7 +128,7 @@ def historical_quotes(bundle, xlsx, day, excluded_amounts=None):
     return records
 
 
-def summarize(records, roster, official, day):
+def summarize(records, roster, official, day, reconciliation=None):
     groups = defaultdict(list)
     values = defaultdict(list)
     amounts = defaultdict(Decimal)
@@ -129,10 +144,11 @@ def summarize(records, roster, official, day):
         sample = values[market]
         anchor = official[market+'_A']
         directions = dict(up=sum(x > 0 for x in sample), down=sum(x < 0 for x in sample), flat=sample.count(0))
+        amount = amounts[market] + (reconciliation or {}).get(market+'_A', 0)
         if (any(n != anchor[k+'_count'] for k, n in directions.items())
-                or not Decimal('.995') <= amounts[market]*100 / anchor['turnover'] <= Decimal('1.005')):
+                or not Decimal('.995') <= amount*100 / anchor['turnover'] <= Decimal('1.005')):
             raise ValueError(f'{day} {market} 方向或成交金额对账异常 {directions} {amounts[market]}')
-        breadth[market] = dict(directions, covered=anchor['listed_count'], listed=anchor['listed_count'],
+        breadth[market] = dict(directions, covered=len(sample), listed=anchor['listed_count'],
                                median=round(float(median(sample)), 6), above3=sum(x > 3 for x in sample),
                                below3=sum(x < -3 for x in sample), method='reconciled')
     breadth['combinedMedian'] = round(float(median(values['SSE']+values['SZSE'])), 6)
@@ -141,12 +157,17 @@ def summarize(records, roster, official, day):
     return breadth, sectors
 
 
-def style_returns(dates):
+def style_returns(dates, archive=None):
     style, sources = [], []
     for code in ('000300', '000852'):
-        body, snapshot = get('daily-structure-index', 'https://yunhq.sse.com.cn:32042/v1/sh1/dayk/'+code,
-                             {'select':'date,close,prevClose,change', 'begin':dates[0].replace('-', ''),
-                              'end':dates[-1].replace('-', '')}, 'https://www.sse.com.cn/')
+        url = 'https://yunhq.sse.com.cn:32042/v1/sh1/dayk/'+code
+        query = {'select':'date,close,prevClose,change', 'begin':dates[0].replace('-', ''),
+                 'end':dates[-1].replace('-', '')}
+        if archive is None:
+            body, snapshot = get('daily-structure-index', url, query, 'https://www.sse.com.cn/')
+        else:
+            snapshot, body = read_capture(archive, 'daily-structure-index', url, query)
+            write_capture(ROOT, ROOT/snapshot.path, body, None, b'')
         if sha256(body).hexdigest() != snapshot.digest:
             raise ValueError(f'指数原表摘要异常 {code}')
         payload = json.loads(body, parse_float=Decimal)
@@ -163,30 +184,45 @@ def style_returns(dates):
     return style, sources
 
 
-def build(db, day):
+def build(db, day, archive=None):
     prior = [r[0] for r in db.execute("SELECT day FROM calendar_day WHERE calendar_code='SSE' AND day<? "
                                        "AND session IN ('full','half') ORDER BY day DESC LIMIT 5", (day,))]
     if len(prior) != 5:
         raise ValueError(f'缺少 5 个前序交易日 {day}')
     dates = prior[::-1]+[day]
-    rosters, sources = industry_rosters(dates[1], day)
+    rosters, sources = industry_rosters(dates[1], day, archive)
     manifest, bundle = {}, None
     windows = {}
     for d in dates[1:]:
         path = BREADTH_DIR / (d+'.json')
+        reconciliation = {}
         if path.exists():
             evidence = json.loads(path.read_bytes())
+            if d == day:
+                checked = analyze(day, dates[-2], evidence['sources'], official_anchors(db, day))
+                for key in ('by_scope', 'return_distribution', 'first_listings', 'suspended'):
+                    if checked[key] != evidence[key]:
+                        raise ValueError(f'宽度原件与统计不符 {day} {key}')
             quotes = active_quotes(evidence, d)
             anchors = {k: dict(v, turnover=evidence['official'][k]['turnover']['value'])
                        for k, v in evidence['by_scope'].items()}
+            if 'block_trades' in evidence['sources']:
+                reconciliation['SSE_A'] = shanghai_block_amount(evidence['sources']['block_trades'], d,
+                                                                 prices(evidence['sources']['valuations'], d))
             sources.append(local_record(path))
         else:
             if d == day:
                 raise ValueError(f'请先归档 {d} 的复盘逐股行情')
             if bundle is None:
+                if not MANIFEST.is_file():
+                    continue
                 manifest = json.loads(MANIFEST.read_bytes())
+                if d not in manifest['shenzhen']:
+                    continue
                 bundle = json.loads(gzip.decompress(read_record(manifest['baostock'])))
                 sources.append(manifest['baostock'])
+            if d not in manifest['shenzhen']:
+                continue
             shenzhen = manifest['shenzhen'][d]
             quotes = historical_quotes(bundle, shenzhen, d)
             sources.append(shenzhen)
@@ -196,7 +232,7 @@ def build(db, day):
                        FROM market_breadth_daily b JOIN market_daily m USING(scope_id,trade_date)
                        WHERE b.trade_date=? AND b.scope_id IN ('SSE_A','SZSE_A') AND m.metric='turnover'""", (d,))}
         as_of = max(date for date in rosters if date <= d)
-        breadth, sectors = summarize(quotes, rosters[as_of], anchors, d)
+        breadth, sectors = summarize(quotes, rosters[as_of], anchors, d, reconciliation)
         if path.exists():
             stats = evidence['return_distribution']
             for market in MARKETS.values():
@@ -207,9 +243,16 @@ def build(db, day):
             if breadth['combinedMedian'] != round(float(stats['SHSZ_A']['median_pct']), 6):
                 raise ValueError(f'沪深中位数复核不符 {d}')
         windows[d] = dict(asOf=as_of, breadth=breadth, sectors=sectors)
-    style, index_sources = style_returns(dates)
-    report = dict(trade_date=day, dates=dates, windows=windows, style=style, sources=sources+index_sources)
-    atomic_bytes(DIRECTORY / (day+'.json'), (json.dumps(report, ensure_ascii=False, indent=1)+'\n').encode())
+    style, index_sources = style_returns(dates, archive)
+    missing = [d for d in dates[1:] if d not in windows]
+    report = dict(trade_date=day, dates=dates, windows=windows, style=style, sources=sources+index_sources, missing=missing)
+    path = DIRECTORY / (day+'.json')
+    encoded = (json.dumps(report, ensure_ascii=False, indent=1)+'\n').encode()
+    old = path.read_bytes() if path.is_file() else None
+    if old is not None and set(json.loads(old)['windows']) - set(windows):
+        raise ValueError(f'{day} 本次结构原件将丢失曾验证的交易日')
+    if old != encoded:
+        atomic_bytes(path, encoded)
     return report
 
 
@@ -232,7 +275,8 @@ def load_daily_structure(data):
                 if any(actual.get(k+'_count') != breadth[d][market][k] for k in ('up','down','flat')):
                     raise ValueError(f'市场宽度与结构样本不符 {d} {market}')
             rows.extend([d, window['asOf'], *row] for row in window['sectors'])
-        if sorted(breadth) != report['dates'][1:]:
+        missing = report.get('missing', [])
+        if day not in breadth or sorted(set(breadth) | set(missing)) != report['dates'][1:] or set(breadth) & set(missing):
             raise ValueError(f'缺少行业样本日 {day}')
         sector = rank_review_sectors(rows, data, breadth).get(day)
         if sector:
@@ -245,6 +289,8 @@ def load_daily_structure(data):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('day')
+    parser.add_argument('--archive', type=Path, help='从已有原件目录读取行业和风格指数')
     args = parser.parse_args()
     with sqlite3.connect((ROOT/'data/market.sqlite').as_uri()+'?mode=ro', uri=True) as db:
-        print(build(db, args.day)['style'])
+        result = build(db, args.day, args.archive.resolve() if args.archive else None)
+        print(json.dumps({'style': result['style'], 'missing': result['missing']}, ensure_ascii=False))

@@ -454,9 +454,9 @@ export function HistoricalIndexTrendSection({ legacy }: { legacy: DailyReviewLeg
 /** 历史态:逐股资金归档里的行业净额与成交额榜(不是实时榜单) */
 export function HistoricalFlowSection({ legacy }: { legacy: DailyReviewLegacyResponse | null }) {
   const f = legacy?.history_flows;
-  if (!f?.available) {
-    return <GlassCard><p className="py-3 text-xs text-muted-foreground">{f?.note || "所选日期没有逐股资金归档。"}</p></GlassCard>;
-  }
+  const sample = legacy?.public_history?.day === legacy?.meta.resolved_date ? legacy?.public_history : null;
+  const coverage = sample?.coverage;
+  const sh = legacy?.shortline_history;
   const flowRow = (label: string, value: number | null, pct: number | null) => (
     <div key={label} className="flex items-center gap-3 border-b border-border/30 pb-1.5 text-sm last:border-0">
       <span className="min-w-0 flex-1 truncate" title={label}>{label}</span>
@@ -466,6 +466,29 @@ export function HistoricalFlowSection({ legacy }: { legacy: DailyReviewLegacyRes
   );
   return (
     <div className="space-y-4">
+      {sample && <GlassCard>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-sm font-semibold">公开来源复盘 · 独立样本</h3>
+          <span className="text-[11px] text-muted-foreground">{sample.day}</span>
+        </div>
+        {sample.pools.map(row => <div key={row.provider} className="mt-3 border-t border-border/40 pt-2 text-xs">
+          <div className="font-medium">{row.provider === "BaoStock" ? "BaoStock 日线复算 · 沪深非 ST" : "打板客收盘 · 沪深京非 ST"}</div>
+          <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 font-mono">
+            <span>涨停 {row.limit_up}</span><span>炸板 {row.broken}</span>
+            <span>{row.provider === "Dabanke" ? "跌停（含 ST）" : "跌停"} {row.limit_down}</span>
+            <span>最高板 {row.highest_board ?? "—"}</span>
+            <span>1 进 2 {row.first_promoted ?? "—"} / {row.first_base ?? "—"}</span>
+          </div>
+          {row.provider === "BaoStock" && <p className="mt-1 text-muted-foreground">
+            {row.listed_match === 1 ? "两所挂牌数已核对。" : "挂牌数或交易状态未完全核对。"}按普通涨跌幅规则计算，特殊交易日可能有差异。
+          </p>}
+        </div>)}
+        {coverage && <p className="mt-3 text-xs leading-relaxed text-muted-foreground">
+          新浪资金与同日收盘价吻合 {coverage.matched} / {coverage.active} 只成交候选。缺行 {coverage.absent} 只，价格不同 {coverage.differences} 只，成交分档全零 {coverage.empty_trades} 只。
+        </p>}
+        <p className="mt-2 text-[11px] text-muted-foreground">各来源的统计范围不同。短线样本单列，未计入东财原池。资金榜只纳入通过全市场核验的日期。</p>
+      </GlassCard>}
+      {!f?.available ? <GlassCard><h3 className="text-sm font-semibold">历史行业资金与成交额榜</h3><p className="py-3 text-xs text-muted-foreground">{f?.note || "所选日期没有逐股资金归档。"}</p></GlassCard> : <>
       <GlassCard>
         <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
           <div className="flex items-center gap-1.5">
@@ -478,11 +501,11 @@ export function HistoricalFlowSection({ legacy }: { legacy: DailyReviewLegacyRes
         <div className="grid gap-4 md:grid-cols-2">
           <div>
             <h4 className="mb-2 text-xs font-semibold text-danger">净流入居前</h4>
-            <div className="space-y-1.5">{f.net_inflow.length === 0 ? <p className="text-xs text-muted-foreground">没有净流入行业</p> : f.net_inflow.map(x => flowRow(x.industry, x.total_net, x.ew_day_pct))}</div>
+            <div className="space-y-1.5">{f.net_inflow.length === 0 ? <p className="text-xs text-muted-foreground">没有可展示的净流入行业（净额缺失或无符合项）</p> : f.net_inflow.map(x => flowRow(x.industry, x.total_net, x.ew_day_pct))}</div>
           </div>
           <div>
             <h4 className="mb-2 text-xs font-semibold text-success">净流出居前</h4>
-            <div className="space-y-1.5">{f.net_outflow.length === 0 ? <p className="text-xs text-muted-foreground">没有净流出行业</p> : f.net_outflow.map(x => flowRow(x.industry, x.total_net, x.ew_day_pct))}</div>
+            <div className="space-y-1.5">{f.net_outflow.length === 0 ? <p className="text-xs text-muted-foreground">没有可展示的净流出行业（净额缺失或无符合项）</p> : f.net_outflow.map(x => flowRow(x.industry, x.total_net, x.ew_day_pct))}</div>
           </div>
         </div>
         <p className="mt-2 text-[11px] text-muted-foreground">{f.note}</p>
@@ -519,7 +542,15 @@ export function HistoricalFlowSection({ legacy }: { legacy: DailyReviewLegacyRes
             </table>
           </div>
         )}
-        <p className="mt-2 text-[11px] text-muted-foreground">未归档的龙虎榜、逐日涨停池与连板梯队不在本表；历史态不以 0 或空榜代替。</p>
+      </GlassCard></>}
+      <GlassCard>
+        <h3 className="text-sm font-semibold">历史龙虎榜 · {legacy?.meta.resolved_date}</h3>
+        <p className="py-2 text-xs text-muted-foreground">
+          {legacy?.market !== "ALL" ? "分所龙虎榜未归档，全国读数不计入所选市场。"
+            : sh?.dragon_rows != null || sh?.dragon_stocks != null || sh?.dragon_detail_available
+              ? <>披露 {sh.dragon_rows ?? "—"} 条 / {sh.dragon_stocks ?? "—"} 只。{sh.dragon_detail_available ? "同日原始明细有留档。" : "未保留同日明细原件指针。"} </>
+              : "该日龙虎榜披露读数未归档，条数及股票数未知。"}
+        </p>
       </GlassCard>
     </div>
   );

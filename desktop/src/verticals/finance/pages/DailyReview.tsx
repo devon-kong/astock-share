@@ -42,6 +42,15 @@ const bucketShort = (key: number, label: string) =>
   key === 11 ? "涨停" : key === -11 ? "跌停" : key === 0 ? "平" : key === 10 ? ">9%" : key === -10 ? "<-9%"
     : label.replace(/^涨\s*/, "+").replace(/^跌\s*/, "-");
 
+const METRIC_LABELS: Record<string, string> = {
+  balance: "两融余额", financing_balance: "融资余额", securities_balance: "融券余额",
+  financing_buy: "融资买入", financing_net_buy: "融资净买入", financing_float_pct: "融资余额占流通市值",
+  pe_total: "市盈率", pe_calculation: "市盈率(计算用股本)", dividend_yield_total_percent: "股息率",
+  dividend_yield_calculation_percent: "股息率(计算用股本)", treasury_10y_percent: "10 年国债",
+};
+const retainedText = (items: string[] | undefined, errors: Record<string, string> | undefined) =>
+  (items ?? []).map(k => `${METRIC_LABELS[k] ?? k}${errors?.[k] ? `（${errors[k]}）` : ""}`).join("、");
+
 type ViewMode = "live" | "close";
 
 const MARKET_OPTIONS: { key: MarketFilter; label: string }[] = [
@@ -121,7 +130,9 @@ function Stat({ k, v, sub, tone, title, tip }: { k: string; v: ReactNode; sub?: 
 export function DailyReview() {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlDateRaw = searchParams.get("date");
-  const selectedDate = urlDateRaw && validPickerDate(urlDateRaw, undefined, shanghaiDay()) ? urlDateRaw : null;
+  const todayShanghai = shanghaiDay();
+  const selectedDate = urlDateRaw && validPickerDate(urlDateRaw) ? urlDateRaw : null;
+  const invalidDate = urlDateRaw !== null && (!selectedDate || selectedDate > todayShanghai);
 
   const marketFromUrl = (() => {
     const raw = searchParams.get("market");
@@ -148,28 +159,16 @@ export function DailyReview() {
 
   // M1/M2: 历史库视图与同步状态
   const bizDay = pageMeta ? pageMeta.context.review_date ?? pageMeta.context.last_trading_day : null;
-  const todayShanghai = shanghaiDay();
-  // 今日/未来的日历链接等同于「最新」；业务日尚未加载时，先隔离早于今天的日期。
+  // Same intent as daily_review_legacy: explicit past Shanghai dates are historical.
+  // Today's explicit date and the latest entry keep the live page behavior.
   const isHistorical = selectedDate !== null && selectedDate < todayShanghai;
-  const legacyRequestDay = isHistorical ? selectedDate : null;
+  const legacyRequestDay = selectedDate;
   const [legacyResponse, setLegacy] = useState<DailyReviewLegacyResponse | null>(null);
   // 切换日期后，不能在新查询返回前把上一屏的历史库读数挂在新日期下。
-  const legacy = legacyResponse?.meta.requested_date === legacyRequestDay && legacyResponse.market === market ? legacyResponse : null;
+  const legacy = !invalidDate && legacyResponse?.meta.requested_date === legacyRequestDay && legacyResponse.market === market && legacyResponse.meta.is_historical === isHistorical ? legacyResponse : null;
   const [legacyLoading, setLegacyLoading] = useState(false);
   const [legacyErr, setLegacyErr] = useState<string | null>(null);
   const legacySeqRef = useRef(0);
-
-  // 非交易日 / 早于最新快照的日历跳转会由后端回退到上一交易日。把选择器
-  // 同步到真正解析出来的交易日，避免输入框显示周六而正文是周五。
-  useEffect(() => {
-    const resolved = legacy?.meta.resolved_date;
-    if (!isHistorical || legacyLoading || !resolved || !selectedDate || resolved === selectedDate) return;
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set("date", resolved);
-      return next;
-    }, { replace: true });
-  }, [isHistorical, legacyLoading, legacy?.meta.resolved_date, selectedDate, setSearchParams]);
 
   const sync = useMarketSync();
   const syncStatus = sync.status;
@@ -190,7 +189,7 @@ export function DailyReview() {
     fetchingRef.current = false;
   };
 
-  useEffect(() => { if (!isHistorical) void loadPage(); }, [isHistorical]);
+  useEffect(() => { if (!invalidDate && !isHistorical) void loadPage(); }, [isHistorical, invalidDate]);
 
   // 加载历史库每日复盘视图（最新态也同时拉取，用于补齐新增指标与区块 3/4）
   const loadLegacy = useCallback(async (dateParam: string | null, mkt: MarketFilter) => {
@@ -211,8 +210,9 @@ export function DailyReview() {
   }, []);
 
   useEffect(() => {
-    void loadLegacy(legacyRequestDay, market);
-  }, [legacyRequestDay, market, loadLegacy, sync.revision]);
+    if (!invalidDate) void loadLegacy(legacyRequestDay, market);
+    else { legacySeqRef.current++; setLegacyLoading(false); }
+  }, [legacyRequestDay, market, loadLegacy, sync.revision, invalidDate]);
 
   const handleSelectDate = useCallback(
     (nextDate: string | null) => {
@@ -250,7 +250,13 @@ export function DailyReview() {
   const legacyDay = legacy?.meta.resolved_date;
   const bseClosed = market === "BSE" && Boolean(legacyDay) && legacyDay! < "2021-11-15";
   const sh = legacy?.shortline_history;
-  const shAll = market === "ALL" ? sh : undefined;
+  const shAll = market === "ALL" && sh?.available ? sh : undefined;
+  const histMargin = legacy?.margin_history;
+  const histVal = legacy?.valuation_history;
+  const historicalMultiBoardCount = shAll && shAll.limit_up != null &&
+    (shAll.boards_complete ?? shAll.boards.reduce((n, b) => n + b.count, 0) === shAll.limit_up)
+    ? shAll.boards.filter(b => b.board >= 2).reduce((n, b) => n + b.count, 0)
+    : null;
   const histRows = legacy?.trend_indices?.rows ?? [];
   const histAbove = (field: "above_ma20" | "above_ma60" | "above_ma250") => {
     const valid = histRows.filter(r => r[field] !== null);
@@ -280,12 +286,12 @@ export function DailyReview() {
     }
   };
   useEffect(() => {
-    if (bizDay && !isHistorical) void loadTiers(bizDay, false);
+    if (bizDay && !isHistorical && !invalidDate) void loadTiers(bizDay, false);
     else { tiersSeq.current++; setTiersLoading(false); }
-  }, [bizDay, isHistorical]);
+  }, [bizDay, isHistorical, invalidDate]);
 
   const tiersReady = (typeof isHistorical !== "undefined" && isHistorical) ? true : (bizDay ? tiersFor === bizDay : ovDone);
-  const dataReady = (typeof isHistorical !== "undefined" && isHistorical) ? !legacyLoading : (globalDone && ovDone && tiersReady);
+  const dataReady = (typeof invalidDate === "undefined" || !invalidDate) && ((typeof isHistorical !== "undefined" && isHistorical) ? !legacyLoading && Boolean(legacy) : (globalDone && ovDone && tiersReady));
 
   const runReview = async () => {
     if (!dataReady || fetchingRef.current || reviewLoading) return;
@@ -319,8 +325,17 @@ export function DailyReview() {
    */
   const dataSummary = (() => {
     const lines: string[] = [];
+    if (typeof invalidDate !== "undefined" && invalidDate) return "【缺口】复盘日期无效或晚于上海今天，未加载数据。";
     const histMode = typeof isHistorical !== "undefined" ? isHistorical : false;
     const leg = typeof legacy !== "undefined" ? legacy : null;
+    const metricLabel = (k: string) => ({
+      balance: "两融余额", financing_balance: "融资余额", securities_balance: "融券余额",
+      financing_buy: "融资买入", financing_net_buy: "融资净买入", financing_float_pct: "融资余额占流通市值",
+      pe_total: "市盈率", pe_calculation: "市盈率(计算用股本)", dividend_yield_total_percent: "股息率",
+      dividend_yield_calculation_percent: "股息率(计算用股本)", treasury_10y_percent: "10 年国债",
+    }[k] ?? k);
+    const retainedTextLocal = (items: string[] | undefined, errs: Record<string, string> | undefined) =>
+      (items ?? []).map(k => `${metricLabel(k)}${errs?.[k] ? `（${errs[k]}）` : ""}`).join("、");
     if (!dataReady) lines.push("【加载中】本轮数据尚未全部返回。不要据此作整屏复盘，等待加载结束。");
     if (!histMode) {
       if (ovDone && (pageErr || !pageMeta)) lines.push(`【缺口】这一屏没取到${pageErr ? `（${pageErr}）` : ""}，业务日和各块数据都不可用，不要下结论。`);
@@ -349,15 +364,17 @@ export function DailyReview() {
       }
     } else if (leg?.meta.resolved_date) {
       lines.push(`【历史复盘日】${leg.meta.resolved_date}（市场口径 ${leg.market}；纯实时短线情绪/龙虎榜/全球实时快照不适用，未混入今日数据）`);
+    } else {
+      lines.push("【缺口】所选历史复盘日的归档视图尚未取得。");
     }
     if (leg && leg.meta.available) {
       const k = leg.kpi;
       const toYi = (v: number | null) => (v == null ? "—" : `${(v / 1e8).toFixed(1)}亿`);
       lines.push(
         `【市场结构与风格·${leg.meta.resolved_date ?? ""}】成交额 ${toYi(k.turnover)}（较前日 ${k.turnover_chg == null ? "—" : `${k.turnover_chg > 0 ? "+" : ""}${toYi(k.turnover_chg)}`}，20日均倍数 ${k.turnover_ma20_ratio != null ? `${k.turnover_ma20_ratio.toFixed(2)}x` : "—"}）；` +
-        `沪深个股中位数 ${k.median_pct != null ? `${k.median_pct > 0 ? "+" : ""}${k.median_pct.toFixed(2)}%` : "—"}（涨超3% ${k.above3_pct?.toFixed(1) ?? "—"}%，跌超3% ${k.below3_pct?.toFixed(1) ?? "—"}%）；` +
+        `${leg.market === "ALL" ? "沪深" : leg.market}个股中位数 ${k.median_pct != null ? `${k.median_pct > 0 ? "+" : ""}${k.median_pct.toFixed(2)}%` : "—"}（涨超3% ${k.above3_pct?.toFixed(1) ?? "—"}%，跌超3% ${k.below3_pct?.toFixed(1) ?? "—"}%）；` +
         `大小盘风格差(300−1000) 当日 ${k.style_spread_1d_pp != null ? `${k.style_spread_1d_pp > 0 ? "+" : ""}${k.style_spread_1d_pp.toFixed(2)}pp` : "—"}，近5日 ${k.style_spread_5d_pp != null ? `${k.style_spread_5d_pp > 0 ? "+" : ""}${k.style_spread_5d_pp.toFixed(2)}pp` : "—"}；` +
-        `全市场大单净流入 ${toYi(k.large_net)}（占成交额 ${k.large_net_ratio_pct?.toFixed(2) ?? "—"}%），全单净流入 ${toYi(k.total_net)}。`,
+        `${leg.market === "ALL" ? "全市场" : leg.market}大单净流入 ${toYi(k.large_net)}（占成交额 ${k.large_net_ratio_pct?.toFixed(2) ?? "—"}%），全单净流入 ${toYi(k.total_net)}。`,
       );
       if (leg.industry_perf.day_top.length > 0) {
         lines.push(`【行业等权涨幅居前·沪深A】${leg.industry_perf.day_top.slice(0, 5).map((x) => `${x.industry}(${x.ew_day_pct != null ? `${x.ew_day_pct > 0 ? "+" : ""}${x.ew_day_pct.toFixed(2)}%` : "—"})`).join("、")}`);
@@ -376,30 +393,43 @@ export function DailyReview() {
           `${r.name} 收 ${r.close ?? "—"}，5日 ${r.r5 == null ? "—" : `${r.r5.toFixed(2)}%`}，20日 ${r.r20 == null ? "—" : `${r.r20.toFixed(2)}%`}，60日 ${r.r60 == null ? "—" : `${r.r60.toFixed(2)}%`}，250日 ${r.r250 == null ? "—" : `${r.r250.toFixed(2)}%`}，年初至今 ${r.ytd == null ? "—" : `${r.ytd.toFixed(2)}%`}，离一年高点 ${r.off_high_pct == null ? "—" : `${r.off_high_pct.toFixed(2)}%`}`).join("；")}`);
         if (leg.trend_indices.note) lines.push(`【读法·历史指数】${leg.trend_indices.note}`);
       }
-      if (histMode && leg.margin_history?.net != null) {
-        lines.push(`【历史融资净买入】${leg.margin_history.date ?? "—"} 三所合计 ${(leg.margin_history.net / 1e8).toFixed(2)} 亿（覆盖 ${leg.margin_history.scopes}/3 所；只恢复当日净买入，不推算余额）。`);
-      } else if (histMode) {
-        lines.push("【缺口】历史融资净买入未归档；不推算两融余额。");
+      if (histMode) {
+        const m = leg.margin_history;
+        if (m) {
+          const amount = (v: number | null) => v == null ? "—" : `${(v / 1e8).toFixed(2)} 亿`;
+          lines.push(`【历史两融·全市场（沪深京）】${m.as_of ?? m.date ?? "—"} 两融余额 ${amount(m.balance)}；融资余额 ${amount(m.financing)} · 融券余额 ${amount(m.short)}；融资净买入 ${amount(m.net)}；融资买入 ${amount(m.buy)}；融资偿还 ${amount(m.repay)}；近 5 日融资净买入 ${amount(m.netBuy5)}。余额来源 ${m.source_label}；取数 ${m.fetched_at ?? "—"}。${m.note}${m.flow_note && !m.note.includes(m.flow_note) ? ` ${m.flow_note}` : ""}`);
+        } else {
+          lines.push(`【缺口】历史两融余额未归档：所选日没有融资归档；不显示 0，也不用实时值补。`);
+        }
+        const v = leg.valuation_history;
+        if (v) {
+          let line = `【历史沪深300估值·跨沪深两市】${v.as_of ?? v.date ?? "—"} 市盈率 ${v.pe ?? "—"} 倍（总股本口径；计算用股本 ${v.peCalc ?? "—"} 倍），股息率 ${v.dy ?? "—"}%（计算用股本 ${v.dyCalc ?? "—"}%），10 年国债 ${v.y10 ?? "—"}%（${v.y10Date ?? "—"}）；盈利收益率 1÷PE = ${v.ey ?? "—"}%；股息率−国债 ${v.dySpread ?? "—"}pp、盈利收益率−国债 ${v.eySpread ?? "—"}pp。来源 ${v.source_label}；取数 ${v.fetched_at ?? "—"}。${v.note}`;
+          if (v.retained_metrics?.length) line += ` 本次采集失败/缺行：${retainedTextLocal(v.retained_metrics, v.errors)}；已保留同一交易日上次成功值，未用其他日或实时值补。`;
+          lines.push(line);
+        } else {
+          lines.push("【缺口】所选日没有估值归档；不显示 0，也不用实时值补。");
+        }
       }
       if (histMode && leg.history_flows?.available) {
         const f = leg.history_flows;
         lines.push(`【历史行业资金·金额新浪/涨跌幅东财】净流入居前 ${f.net_inflow.map(x => `${x.industry}(${x.total_net == null ? "—" : `${(x.total_net / 1e8).toFixed(2)}亿`})`).join("、") || "—"}；净流出居前 ${f.net_outflow.map(x => `${x.industry}(${x.total_net == null ? "—" : `${(x.total_net / 1e8).toFixed(2)}亿`})`).join("、") || "—"}`);
         lines.push(`【历史成交额居前·金额新浪/涨跌幅东财】${f.turnover_top.slice(0, 10).map(x => `${x.name ?? x.symbol}(${x.amount == null ? "—" : `${(x.amount / 1e8).toFixed(2)}亿`})`).join("、") || "—"}`);
-        lines.push(f.bucket_scope === "ALL"
+        if (f.bucket_covered > 0) lines.push(f.bucket_scope === "ALL"
           ? `【历史涨跌幅分档·21档+独立池】样本 ${f.bucket_sample} 只（全A）；涨停/跌停 ${legacy?.shortline_history?.limit_up ?? "—"}/${legacy?.shortline_history?.limit_down ?? "—"} 是独立池计数，不并入 21 档，不宣称互斥。`
           : `【历史涨跌幅分档·仅21档】样本 ${f.bucket_sample} 只（${f.bucket_scope}）；该口径涨停/跌停池未归档，全国池不混入。`);
-        if (legacy && legacy.shortline_history?.available) {
-          const sh = legacy.shortline_history;
-          lines.push(`【历史短线事实·按日压缩】涨停 ${sh.limit_up ?? "—"}、跌停 ${sh.limit_down ?? "—"}、炸板 ${sh.broken ?? "—"}、最高 ${sh.highest_board ?? "—"} 板、1进2 ${sh.promotion_promoted ?? "—"}/${sh.promotion_base ?? "—"}、龙虎榜 ${sh.dragon_stocks ?? "—"} 只；昨日涨停平均 ${sh.money_effect_avg_ret == null ? "—" : `${sh.money_effect_avg_ret.toFixed(2)}%`}、中位 ${sh.money_effect_median_ret == null ? "—" : `${sh.money_effect_median_ret.toFixed(2)}%`}（不可互换，样本 ${sh.money_effect_sample ?? "—"} 只）；连板分布 ${sh.boards.map(x => `${x.board}板${x.count}`).join("、") || "—"}；${sh.dragon_detail_available ? "龙虎榜同日原始明细可按指针读取，不复制进事实行；" : ""}来自同日快照压缩事实，不含全量池。`);
-        } else {
-          lines.push(`【缺口】${legacy?.meta.resolved_date ?? "所选日"} 没有按日压缩的涨停池/龙虎榜事实；涨跌幅分档可算部分已在上文，连板/晋级/涨停分档不得以 0 代替。`);
-        }
+        else lines.push("【缺口】历史逐股涨跌幅分档缺少同日样本。");
         if (f.note) lines.push(`【读法·历史资金】${f.note}`);
+      } else if (histMode) {
+        lines.push(`【缺口·历史逐股资金】${leg.history_flows?.note ?? "该日没有该市场逐股资金归档。"}`);
       }
       if (histMode) {
-        lines.push(leg?.shortline_history?.available
-          ? "【缺口】历史逐日池只有按日压缩的计数/连板分布/龙虎榜条数，没有全量榜单与逐笔明细；两融余额曲线与沪深300估值历史也未归档，不要用 0、空榜或今日实时快照补。融资只恢复当日净买入，不等于余额。"
-          : "【缺口】历史涨停/跌停/连板梯队/晋级/涨停分档与龙虎榜逐日池未归档，两融余额曲线与沪深300估值历史也未归档；这些块历史态不展示，不要用 0、空榜或今日实时快照补。融资只恢复当日净买入，不等于余额。");
+        if (legacy && legacy.shortline_history?.available) {
+          const sh = legacy.shortline_history;
+          lines.push(`【历史短线事实·按日压缩】涨停 ${sh.limit_up ?? "—"}、跌停 ${sh.limit_down ?? "—"}、炸板 ${sh.broken ?? "—"}、最高 ${sh.highest_board ?? "—"} 板、1进2 ${sh.promotion_promoted ?? "—"}/${sh.promotion_base ?? "—"}、龙虎榜 ${sh.dragon_rows ?? "—"} 条 / ${sh.dragon_stocks ?? "—"} 只；昨日涨停平均 ${sh.money_effect_avg_ret == null ? "—" : `${sh.money_effect_avg_ret.toFixed(2)}%`}、中位 ${sh.money_effect_median_ret == null ? "—" : `${sh.money_effect_median_ret.toFixed(2)}%`}（不可互换，样本 ${sh.money_effect_sample ?? "—"} 只）；连板分布 ${sh.boards.map(x => `${x.board}板${x.count}`).join("、") || "—"}；${sh.dragon_detail_available ? "龙虎榜同日原始明细可按指针读取，不复制进事实行；" : ""}来自同日快照压缩事实，不含全量池。${sh.note ?? ""}`);
+        } else {
+          lines.push(`【缺口·历史短线】${leg.shortline_history?.note ?? "该日没有该市场短线事实"}`);
+        }
+        if (leg.shortline_history?.available) lines.push("【缺口】历史逐日池只有按日压缩的可用字段，完整个股榜单未在本页展开；缺字段见各项读数。" );
       }
       if (leg.meta.gaps.length > 0) {
         lines.push(`【读法·历史库缺口】${leg.meta.gaps.join("；")}`);
@@ -491,13 +521,14 @@ export function DailyReview() {
     series: [{ type: "bar", data: B.buckets.map((b) => ({ value: b.count, itemStyle: { color: b.key > 0 ? palette.rise : b.key < 0 ? palette.fall : palette.benchmark } })), label: { show: true, position: "top", fontSize: 9, color: palette.text } }],
   } : null, [isHistorical, B, palette]);
 
-  const marginOption = useMemo(() => !isHistorical && M && M.series.length ? {
+  const marginSeries = isHistorical ? (histMargin?.series ?? []) : (M?.series ?? []);
+  const marginOption = useMemo(() => marginSeries.length ? {
     grid: { left: 56, right: 12, top: 16, bottom: 28 },
     tooltip: { trigger: "axis", backgroundColor: palette.tooltipBg, textStyle: { color: palette.tooltipText }, valueFormatter: (v: unknown) => `${fmt(Number(v), 0)} 亿` },
-    xAxis: { type: "category", data: M.series.map((x) => x.date.slice(5)), axisLabel: { color: palette.text, fontSize: 10 }, axisLine: { lineStyle: { color: palette.axis } } },
+    xAxis: { type: "category", data: marginSeries.map((x) => x.date.slice(5)), axisLabel: { color: palette.text, fontSize: 10 }, axisLine: { lineStyle: { color: palette.axis } } },
     yAxis: { type: "value", scale: true, axisLabel: { color: palette.text, fontSize: 10, formatter: (v: number) => `${fmt(v, 0)}` }, splitLine: { lineStyle: { color: palette.grid } } },
-    series: [{ type: "line", name: "两融余额", showSymbol: false, data: M.series.map((x) => (x.balance === null ? null : Math.round(x.balance / 1e8))), lineStyle: { color: palette.primary, width: 2 }, itemStyle: { color: palette.primary } }],
-  } : null, [isHistorical, M, palette]);
+    series: [{ type: "line", name: "两融余额", showSymbol: false, connectNulls: false, data: marginSeries.map((x) => (x.balance === null ? null : Math.round(x.balance / 1e8))), lineStyle: { color: palette.primary, width: 2 }, itemStyle: { color: palette.primary } }],
+  } : null, [marginSeries, palette]);
 
   const flowIn = F ? F.rows.filter((x) => x.net !== null && x.net > 0).slice(0, 8) : [];
   const flowOut = F ? F.rows.filter((x) => x.net !== null && x.net < 0).sort((a, b) => a.net! - b.net!).slice(0, 8) : [];
@@ -525,12 +556,13 @@ export function DailyReview() {
   const legMarketRow = useMemo(() => {
     if (!legacy || legacy.market_compare.length === 0) return null;
     if (market === "ALL") {
-      const hasUp = legacy.market_compare.every((r) => r.up_count != null);
-      const hasDown = legacy.market_compare.every((r) => r.down_count != null);
-      const hasComp = legacy.market_compare.every((r) => r.comparable_count != null);
-      const up = hasUp ? legacy.market_compare.reduce((s, r) => s + (r.up_count ?? 0), 0) : null;
-      const down = hasDown ? legacy.market_compare.reduce((s, r) => s + (r.down_count ?? 0), 0) : null;
-      const comp = hasComp ? legacy.market_compare.reduce((s, r) => s + (r.comparable_count ?? 0), 0) : null;
+      const applicable = legacy.market_compare.filter(r=>r.market !== "BSE" || (legacy.meta.resolved_date ?? "") >= "2021-11-15");
+      const hasUp = applicable.length > 0 && applicable.every((r) => r.up_count != null);
+      const hasDown = applicable.length > 0 && applicable.every((r) => r.down_count != null);
+      const hasComp = applicable.length > 0 && applicable.every((r) => r.comparable_count != null);
+      const up = hasUp ? applicable.reduce((s, r) => s + (r.up_count ?? 0), 0) : null;
+      const down = hasDown ? applicable.reduce((s, r) => s + (r.down_count ?? 0), 0) : null;
+      const comp = hasComp ? applicable.reduce((s, r) => s + (r.comparable_count ?? 0), 0) : null;
       return { up, down, upRatio: up != null && comp != null && comp > 0 ? (up / comp) * 100 : null };
     }
     const row = legacy.market_compare.find((r) => r.market === market);
@@ -542,6 +574,11 @@ export function DailyReview() {
   const useLegacyTurnover = !isHistorical && !!bizDay && legacy?.meta.resolved_date === bizDay
     && T?.amountDate !== bizDay && legKpi?.turnover != null;
   const useLiveTurnover = !isHistorical && market === "ALL" && T?.lastAmount != null && !useLegacyTurnover;
+
+  if (invalidDate) return <div><PageHeader title="每日复盘" subtitle="日期无效" /><GlassCard>
+    <p role="alert" className="text-warning text-sm">日期必须为有效的 YYYY-MM-DD，不能查看未来日期的每日复盘。</p>
+    <button className="mt-3 text-primary text-sm" onClick={()=>handleSelectDate(null)}>返回最新</button>
+  </GlassCard></div>;
 
   return (
     <div>
@@ -564,7 +601,7 @@ export function DailyReview() {
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </button>
-          <TradingDatePicker label="选择复盘交易日" value={selectedDate ?? activeDay ?? shanghaiDay()}
+          <TradingDatePicker label="选择复盘交易日" value={(isHistorical ? legacy?.meta.resolved_date : selectedDate) ?? selectedDate ?? activeDay ?? shanghaiDay()}
             min={nav?.min_date ?? undefined} onChange={handleSelectDate} />
           <button
             type="button"
@@ -651,7 +688,7 @@ export function DailyReview() {
 
       {isHistorical && (
         <div className="mb-4 rounded-lg border border-primary/40 bg-primary/5 px-3 py-2 text-xs text-foreground">
-          当前处于<strong>历史回看模式</strong>（展示交易日 <span className="font-mono font-semibold">{activeDay}</span>，市场口径：{MARKET_OPTIONS.find((m) => m.key === market)?.label}）。
+          当前处于<strong>历史回看模式</strong>（{legacyDay ? "展示交易日 " : "请求日期，待解析 "} <span className="font-mono font-semibold">{legacyDay ?? selectedDate}</span>，市场口径：{MARKET_OPTIONS.find((m) => m.key === market)?.label}）。
           历史指标按归档覆盖展示。
           {legacy?.meta.gaps && legacy.meta.gaps.length > 0 && (
             <span className="ml-2 text-warning">说明：{legacy.meta.gaps.join("；")}</span>
@@ -744,8 +781,8 @@ export function DailyReview() {
 
           {/* 新增卡 A：沪深个股中位数与 ±3% 占比 */}
           <Stat
-            k={`沪深个股中位数${legacySuffix}`}
-            tip={`全市场沪深有效个股涨跌幅中位数，以及涨超 3% / 跌超 3% 的家数占比，反映多数个股的真实体感。${legacy?.stock_dist.source === "stock_archive" ? " 该日官方宽度缺失，涨跌幅来自东财同日估值表 CHANGE_RATE（独立日行情），金额来自新浪资金表。" : ""}`}
+            k={`${market === "ALL" ? "沪深" : MARKET_OPTIONS.find(m => m.key === market)?.label}个股中位数${legacySuffix}`}
+            tip={`所选市场有效个股涨跌幅中位数（全市场按沪深口径），以及涨超 3% / 跌超 3% 的家数占比，反映多数个股的真实体感。${legacy?.stock_dist.source === "stock_archive" ? " 该日官方宽度缺失，涨跌幅来自经核验的同日独立行情，金额来自新浪资金表。" : ""}`}
             v={<span className={pctColor(legKpi?.median_pct)}>{pctText(legKpi?.median_pct)}</span>}
             sub={
               legKpi && (legKpi.above3_pct != null || legKpi.below3_pct != null) ? (
@@ -753,7 +790,7 @@ export function DailyReview() {
                   涨&gt;3% <span className="text-danger">{legKpi.above3_pct != null ? `${legKpi.above3_pct.toFixed(1)}%` : "—"}</span> · 跌&gt;3%{" "}
                   <span className="text-success">{legKpi.below3_pct != null ? `${legKpi.below3_pct.toFixed(1)}%` : "—"}</span>
                 </>
-              ) : legacyLoading ? "加载中" : market === "BSE" ? "沪深分布不含北交所" : "该日沪深个股分布尚未核齐"
+              ) : legacyLoading ? "加载中" : market === "BSE" ? "北交所个股分布未归档" : "该日所选市场个股分布尚未核齐"
             }
           />
 
@@ -805,7 +842,7 @@ export function DailyReview() {
             v={isHistorical ? (shAll ? <><span className="text-danger">{shAll.limit_up ?? "—"}</span> / <span className="text-success">{shAll.limit_down ?? "—"}</span></> : "—")
               : S ? <><span className="text-danger">{S.zt ?? "—"}</span> / <span className="text-success">{S.dt ?? "—"}</span></> : "—"}
             sub={isHistorical
-              ? (shAll ? <>炸板 {shAll.broken ?? "—"} · 封板率 {shAll.broken_rate != null ? `${((1 - shAll.broken_rate) * 100).toFixed(1)}%` : "—"} · 全国池 · {shAll.date ?? legacyDay}</>
+              ? (shAll && (shAll.limit_up != null || shAll.limit_down != null || shAll.broken != null || shAll.broken_rate != null) ? <>炸板 {shAll.broken ?? "—"} · 封板率 {shAll.broken_rate != null ? `${((1 - shAll.broken_rate) * 100).toFixed(1)}%` : "—"} · 全国池 · {shAll.date ?? legacyDay}</>
                 : market === "ALL" ? "该日全国涨停/跌停池未归档" : "该日分所涨停池未归档；全国池不混入")
               : S ? <>炸板 {S.zb ?? "—"} · 封板率 {shareText(S.sealRate)}</> : ovDone ? "没取到" : "加载中"}
           />
@@ -814,7 +851,7 @@ export function DailyReview() {
             title={SPECULATION_RULE}
             v={isHistorical ? (shAll?.highest_board != null ? `${shAll.highest_board} 板` : "—") : S?.maxBoards != null ? `${S.maxBoards} 板` : "—"}
             sub={isHistorical
-              ? (shAll ? <>2 板及以上 {shAll.boards.filter(b => b.board >= 2).reduce((n,b) => n + b.count, 0)} 只 · 日期 {shAll.date ?? legacyDay}</> : "该日连板池未归档")
+              ? (historicalMultiBoardCount != null ? <>2 板及以上 {historicalMultiBoardCount} 只 · 日期 {legacyDay}</> : "该日缺少完整连板分布")
               : S ? <>2 板及以上 {S.lianban ?? "—"} 只{S.label && <> · 题材热度 <span className="text-primary">{S.label}</span></>}</> : ovDone ? "没取到" : "加载中"}
           />
           <Stat
@@ -823,7 +860,7 @@ export function DailyReview() {
               ? (shAll ? <span className={pctColor(shAll.money_effect_avg_ret)}>平均 {pctText(shAll.money_effect_avg_ret)} / 中位 {pctText(shAll.money_effect_median_ret)}</span> : "—")
               : <span className={pctColor(S?.yesterday?.avg)}>{pctText(S?.yesterday?.avg)}</span>}
             sub={isHistorical
-              ? (shAll ? <>平均与中位不可互换 · 样本 {shAll.money_effect_sample ?? "—"} 只 · 1进2 {shareText(shAll.promotion_rate)}</> : "该日昨日涨停池未归档")
+              ? (shAll && (shAll.money_effect_sample != null || shAll.money_effect_avg_ret != null || shAll.money_effect_median_ret != null || shAll.promotion_rate != null) ? <>平均与中位不可互换 · 样本 {shAll.money_effect_sample ?? "—"} 只 · 1进2 {shareText(shAll.promotion_rate)}</> : "该日昨日涨停池未归档")
               : S?.yesterday ? <>平均涨跌 · 上涨占比 {shareText(S.yesterday.upShare)} · 晋级 {shareText(S.promotionAll?.rate)}</> : ovDone ? "没取到" : "加载中"}
           />
           <Stat
@@ -831,21 +868,28 @@ export function DailyReview() {
             title="收盘价 ≥ 均线的指数个数 / 有效指数个数；只计有均线值的指数"
             v={isHistorical ? histAbove("above_ma20") : aboveCount("ma20")}
             sub={isHistorical
-              ? (histRows.length ? <>站上 60 日线 {histAbove("above_ma60")} · 250 日线 {histAbove("above_ma250")} · 仅计有效指数</> : "历史指数日线未归档")
+              ? (histRows.some(r=>r.above_ma20 != null || r.above_ma60 != null || r.above_ma250 != null) ? <>站上 60 日线 {histAbove("above_ma60")} · 250 日线 {histAbove("above_ma250")} · 仅计有效指数</> : "该日指数均线缺少可计算的日线窗口")
               : <>站上 60 日线 {aboveCount("ma60")} · 250 日线 {aboveCount("ma250")}</>}
           />
           <Stat
-            k={`两融余额${isHistorical ? legacySuffix : !isHistorical && M?.date ? ` · ${M.date.slice(5)}` : ""}`}
-            v={isHistorical ? "—" : M?.balance != null ? yiText(M.balance) : "—"}
+            k={`两融余额${isHistorical ? legacySuffix : !isHistorical && M?.date ? ` · ${M.date.slice(5)}` : ""}${isHistorical ? " · 全市场" : ""}`}
+            title="全市场（沪深京）两融余额，单位亿元；余额与融资净买入分开，T 日数据 T+1 披露"
+            v={isHistorical ? (histMargin?.balance != null ? yiText(histMargin.balance) : "—") : M?.balance != null ? yiText(M.balance) : "—"}
             sub={isHistorical
-              ? (legacy?.margin_history?.scopes ? <>三所当日融资净买入 <span className={pctColor(legacy.margin_history.net)}>{signedYi(legacy.margin_history.net)}</span>；余额未归档，不用净买入充数</> : "历史融资余额未归档")
+              ? (histMargin
+                ? <>{histMargin.metric_states?.balance === "retained" ? <span className="text-warning">余额沿用上次 · </span> : null}融资余额 {yiText(histMargin.financing)} · 净买入 <span className={pctColor(histMargin.net)}>{signedYi(histMargin.net)}</span> · 截至 {histMargin.as_of ?? legacyDay} · {histMargin.net_note ?? histMargin.flow_note ?? histMargin.note}</>
+                : "历史融资余额未归档")
               : M ? <>比 5 个交易日前 <span className={pctColor(M.chg5)}>{signedYi(M.chg5)}</span></> : ovDone ? "没取到" : "加载中"}
           />
           <Stat
-            k={`沪深300${isHistorical ? legacySuffix : !isHistorical && V?.date ? ` · ${V.date.slice(5)}` : ""}`}
+            k={`沪深300${isHistorical ? legacySuffix : !isHistorical && V?.date ? ` · ${V.date.slice(5)}` : ""}${isHistorical ? " · 跨沪深两市" : ""}`}
             title="市盈率、股息率来自中证官网(总股本口径);10 年国债来自中债。只是收益率的差,不是估值判断"
-            v={isHistorical ? "—" : V?.pe != null ? `${V.pe} 倍` : "—"}
-            sub={isHistorical ? "历史沪深300估值/10Y国债未归档，不用实时值补" : V ? <>股息率 {V.dy ?? "—"}% · 10 年国债 {V.y10 ?? "—"}%</> : ovDone ? "没取到" : "加载中"}
+            v={isHistorical ? (histVal?.pe != null ? `${histVal.pe} 倍` : "—") : V?.pe != null ? `${V.pe} 倍` : "—"}
+            sub={isHistorical
+              ? (histVal
+                ? <>股息率 {histVal.dy ?? "—"}% · 10 年国债 {histVal.y10 ?? "—"}%{histVal.metric_states?.treasury_10y_percent === "retained" ? <span className="text-warning">（沿用上次）</span> : null} · 截至 {histVal.as_of ?? legacyDay} · 中证/中债</>
+                : "历史沪深300估值未归档")
+              : V ? <>股息率 {V.dy ?? "—"}% · 10 年国债 {V.y10 ?? "—"}%</> : ovDone ? "没取到" : "加载中"}
           />
         </div>
       </Section>
@@ -1012,7 +1056,7 @@ export function DailyReview() {
                   </div>
                   <div className="rounded border border-border/50 bg-background/40 px-2 py-1.5">
                     <div className="text-[10px] text-muted-foreground">最高板 / 1进2</div>
-                    <div className="font-mono text-sm">{shAll.highest_board != null ? `${shAll.highest_board} 板` : "—"} / {shAll.promotion_base ? `${shAll.promotion_promoted ?? "—"}/${shAll.promotion_base}` : "—"}</div>
+                    <div className="font-mono text-sm">{shAll.highest_board != null ? `${shAll.highest_board} 板` : "—"} / {shAll.promotion_base != null ? `${shAll.promotion_promoted ?? "—"}/${shAll.promotion_base}` : "—"}</div>
                   </div>
                   <div className="rounded border border-border/50 bg-background/40 px-2 py-1.5">
                     <div className="text-[10px] text-muted-foreground">昨日涨停平均 / 中位（不可互换）</div>
@@ -1024,7 +1068,7 @@ export function DailyReview() {
                 <h3 className="text-xs font-semibold">涨跌幅分档 · 21 档（不含涨跌停判定）</h3>
                 <span className="text-[11px] text-muted-foreground">
                   {legacy?.history_flows?.bucket_covered
-                    ? `${legacy.history_flows.bucket_covered} / ${legacy.history_flows.bucket_sample} 只有同日东财 CHANGE_RATE · ${legacy.history_flows.bucket_scope}`
+                    ? `${legacy.history_flows.bucket_covered} / ${legacy.history_flows.bucket_sample} 只已核对同日涨跌幅 · ${legacy.history_flows.bucket_scope}`
                     : "没有可用的同日涨跌幅审计"}
                 </span>
               </div>
@@ -1034,24 +1078,24 @@ export function DailyReview() {
                     {legacy.history_flows.buckets.filter(b => b.key !== 11 && b.key !== -11).map(b => (
                       <div key={b.key} className="rounded border border-border/50 bg-background/40 px-1.5 py-1">
                         <div className="truncate text-[10px] text-muted-foreground">{b.label}</div>
-                        <div className="font-mono text-xs">{b.count}</div>
+                        <div className="font-mono text-xs">{b.count ?? "—"}</div>
                       </div>
                     ))}
                   </div>
                   <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">
                     {legacy.history_flows.bucket_scope === "ALL"
-                      ? `21 档来自同日东财 CHANGE_RATE，样本 ${legacy.history_flows.bucket_sample} 只；涨停/跌停 ${shAll?.limit_up ?? "—"}/${shAll?.limit_down ?? "—"} 是独立池计数，不并入 21 档、不宣称互斥。`
+                      ? `21 档来自同日独立行情，样本 ${legacy.history_flows.bucket_sample} 只；涨停/跌停 ${shAll?.limit_up ?? "—"}/${shAll?.limit_down ?? "—"} 是独立池计数，不并入 21 档、不宣称互斥。`
                       : `仅展示本所 ${legacy.history_flows.bucket_sample} 只的 21 档；本所涨停/跌停池未归档，全国池计数不混入本所。`}
-                    {shAll?.available
-                      ? ` 连板分布 ${shAll.boards.map(x => `${x.board}板 ${x.count}`).join(" · ") || "—"}；龙虎榜 ${shAll.dragon_rows ?? "—"} 条 / ${shAll.dragon_stocks ?? "—"} 只${shAll.dragon_detail_available ? "（同日原始明细可按指针读取，不复制进事实行）" : ""}；平均/中位已分列。`
-                      : " 连板梯队、晋级率、涨停分档依赖同日逐日池；没有同口径事实时不展示、不以 0 或空榜代替。"}
                   </p>
                 </>
               ) : (
                 <p className="py-2 text-center text-xs text-muted-foreground">
-                  所选日期没有完整的同日涨跌幅审计，21 档与独立涨停/跌停池不可算；历史逐日涨停池/连板/晋级也未归档，不以 0 或空榜代替。
+                  所选日期没有可用的同日逐股涨跌幅样本，21 档留空。
                 </p>
               )}
+              <p className="mt-2 text-[11px] leading-relaxed text-muted-foreground">{shAll?.available
+                ? `连板分布${shAll.boards_complete ? "" : "（覆盖不完整）"} ${shAll.boards.map(x => `${x.board}板 ${x.count}`).join(" · ") || "—"}；龙虎榜 ${shAll.dragon_rows ?? "—"} 条 / ${shAll.dragon_stocks ?? "—"} 只${shAll.dragon_detail_available ? "（同日原始明细可按指针读取）" : ""}。${shAll.note}`
+                : legacy?.shortline_history?.note ?? "短线归档尚未取得。"}</p>
             </div>
           </GlassCard>
         ) : (
@@ -1134,13 +1178,76 @@ export function DailyReview() {
         {isHistorical ? (
           <>
             <HistoricalIndexTrendSection legacy={legacy} />
-            <GlassCard className="mt-4 border-dashed border-border/70 bg-muted/10">
-              <p className="py-3 text-center text-xs text-muted-foreground">
-                两融余额曲线与沪深300估值/国债收益率：历史库只归档逐日成交、宽度、指数日线与资金，未归档两融余额与中证估值历史；
-                这两块在历史态留空，不以实时快照补。指数中长期位置已按归档日线恢复。
-                {legacy?.margin_history?.net != null && <> 当日三所融资净买入 <span className={cn("font-mono", pctColor(legacy.margin_history.net))}>{signedYi(legacy.margin_history.net)}</span>（{legacy.margin_history.scopes}/3 所，T 日披露；不推算余额）。</>}
-              </p>
-            </GlassCard>
+            <div className="mt-4 grid gap-3 lg:grid-cols-2">
+              <GlassCard className="min-w-0">
+                <BlockHead title="两融余额(亿元)" page={null} id="margin" date={histMargin?.as_of ?? null}
+                  extra={<span className="text-[11px] text-muted-foreground">全市场 · 东财 · T+1 披露</span>} />
+                {!histMargin ? (
+                  <p className="py-3 text-xs text-muted-foreground">该日两融余额未归档；不显示 0，也不用净买入或实时值补。</p>
+                ) : <>
+                  {marginOption && marginSeries.some(x => x.balance !== null) ? <EChart option={marginOption} height={160} /> : null}
+                  <div className="mt-2 grid grid-cols-3 gap-2">
+                    <Stat k="当日融资买入" v={yiText(histMargin.buy)} />
+                    <Stat k="当日融资偿还" v={yiText(histMargin.repay)} />
+                    <Stat k="当日融资净买入" v={<span className={pctColor(histMargin.net)}>{signedYi(histMargin.net)}</span>} />
+                  </div>
+                  <div className="mt-2 grid grid-cols-3 gap-2">
+                    <Stat k="比 5 个交易日前" v={<span className={pctColor(histMargin.chg5)}>{signedYi(histMargin.chg5)}</span>} />
+                    <Stat k="比 20 个交易日前" v={<span className={pctColor(histMargin.chg20)}>{signedYi(histMargin.chg20)}</span>} />
+                    <Stat k="近 5 日融资净买入" v={<span className={pctColor(histMargin.netBuy5)}>{signedYi(histMargin.netBuy5)}</span>}
+                      sub={`融资余额占流通市值 ${histMargin.floatPct == null ? "—" : `${histMargin.floatPct.toFixed(2)}%`}`} />
+                  </div>
+                  {histMargin.retained_metrics?.length ? (
+                    <p className="mt-1 text-[11px] text-warning">
+                      本次采集失败/缺行：{retainedText(histMargin.retained_metrics, histMargin.errors)}；已保留同一交易日上次成功值，未用其他日或实时值补。
+                    </p>
+                  ) : null}
+                  <p className="mt-2 text-[11px] text-muted-foreground">
+                    {histMargin.note} 来源：{histMargin.source_label}；取数 {histMargin.fetched_at?.slice(0, 16).replace("T", " ") ?? "—"}；归档 {histMargin.coverage.archived}/{histMargin.coverage.expected} 个交易日。
+                  </p>
+                </>}
+              </GlassCard>
+              <GlassCard className="min-w-0">
+                <BlockHead title="沪深300 估值与国债收益率" page={null} id="valuation" date={histVal?.as_of ?? null}
+                  extra={<span className="text-[11px] text-muted-foreground">总股本口径 · 中证/中债</span>} />
+                {!histVal ? (
+                  <p className="py-3 text-xs text-muted-foreground">该日沪深300估值未归档。</p>
+                ) : <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <Stat k="市盈率" v={histVal.pe != null ? `${histVal.pe} 倍` : "—"} sub={`计算用股本口径 ${histVal.peCalc ?? "—"} 倍`} />
+                    <Stat k="股息率" v={histVal.dy != null ? `${histVal.dy}%` : "—"} sub={`计算用股本口径 ${histVal.dyCalc ?? "—"}%`} />
+                    <Stat k="10 年国债收益率" v={histVal.y10 != null ? `${histVal.y10}%` : "—"} sub={histVal.y10Date ?? undefined} />
+                    <Stat k="差值(百分点)" v={histVal.dySpread != null ? `${histVal.dySpread > 0 ? "+" : ""}${histVal.dySpread}` : "—"} sub={`股息率 − 国债；盈利收益率 − 国债 ${histVal.eySpread == null ? "—" : `${histVal.eySpread > 0 ? "+" : ""}${histVal.eySpread}`}`} />
+                  </div>
+                  {histVal.retained_metrics?.length ? (
+                    <p className="mt-1 text-[11px] text-warning">
+                      本次采集失败/缺行：{retainedText(histVal.retained_metrics, histVal.errors)}；已保留同一交易日上次成功值，未用其他日或实时值补。
+                    </p>
+                  ) : null}
+                  <p className="mt-2 text-[11px] text-muted-foreground">
+                    盈利收益率 = 1 ÷ 市盈率 = {histVal.ey ?? "—"}%。{histVal.note} 取数 {histVal.fetched_at?.slice(0, 16).replace("T", " ") ?? "—"}。
+                  </p>
+                  <details className="mt-2">
+                    <summary className="cursor-pointer text-[11px] text-muted-foreground">归档逐日（最多 10 行）</summary>
+                    <div className="mt-1 overflow-x-auto">
+                      <table className="w-full text-[11px]">
+                        <thead><tr className="border-b border-border/40 text-left text-muted-foreground"><th className="px-1 py-1 font-medium">日期</th><th className="px-1 py-1 text-right font-medium">PE</th><th className="px-1 py-1 text-right font-medium">股息率</th><th className="px-1 py-1 text-right font-medium">10Y</th></tr></thead>
+                        <tbody>
+                          {histVal.series.filter(x => x.pe != null || x.dy != null || x.y10 != null).slice(-10).map(x => (
+                            <tr key={x.date} className="border-b border-border/20 last:border-0">
+                              <td className="px-1 py-1 font-mono">{x.date.slice(5)}</td>
+                              <td className="px-1 py-1 text-right font-mono">{x.pe ?? "—"}</td>
+                              <td className="px-1 py-1 text-right font-mono">{x.dy == null ? "—" : `${x.dy}%`}</td>
+                              <td className="px-1 py-1 text-right font-mono">{x.y10 == null ? "—" : `${x.y10}%`}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </details>
+                </>}
+              </GlassCard>
+            </div>
           </>
         ) : (
           <>

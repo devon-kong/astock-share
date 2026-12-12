@@ -10,6 +10,21 @@
 
 /* ==================== 0. 全局元信息 ==================== */
 
+export interface LegacyMetricMeta {
+  value: number | null;
+  state: string;
+  revision: number;
+  observed_at?: string | null;
+  source?: string;
+  source_url?: string | null;
+  source_refs?: unknown[];
+  last_attempt?: { at?: string | null; day?: string | null; state?: string | null; error?: string | null };
+  retained_since?: string | null;
+  previous_value?: number | null;
+  previous_observed_at?: string | null;
+  companions?: Record<string, string | null>;
+}
+
 export interface LegacyMeta {
   available: boolean;
   db_latest_day: string | null;
@@ -160,7 +175,7 @@ export interface LegacyHistoryFlows {
   available: boolean;
   source: "stock_archive";
   amount_source: "sina_moneyflow";
-  return_source: "eastmoney_change_rate";
+  return_source: "eastmoney_change_rate" | "verified_daily_bars";
   stocks: number;
   industries: number;
   unclassified: number;
@@ -171,7 +186,7 @@ export interface LegacyHistoryFlows {
   amount_coverage_pct: number | null;
   classified_coverage_pct: number | null;
   valid_scopes: string[];
-  buckets: { key: number; label: string; count: number }[];
+  buckets: { key: number; label: string; count: number | null }[];
   bucket_covered: number;
   bucket_unknown: number;
   bucket_scope: "ALL" | "SSE" | "SZSE" | "BSE";
@@ -276,7 +291,7 @@ export interface DailyReviewLegacyResponse {
   stock_dist: {
     source?: "official" | "stock_archive" | null;
     counts_source?: "official" | "stock_archive" | null;
-    return_source?: "eastmoney_change_rate" | null;
+    return_source?: "eastmoney_change_rate" | "verified_daily_bars" | null;
     amount_source?: "sina_moneyflow" | null;
     rows: StockDistRow[];
     note: string | null;
@@ -295,9 +310,87 @@ export interface DailyReviewLegacyResponse {
     buy: number | null;
     repay: number | null;
     net: number | null;
+    /** 全市场两融余额(元);与三所融资净买入分开归档 */
+    balance: number | null;
+    financing: number | null;
+    short: number | null;
+    financingBuy: number | null;
+    floatPct: number | null;
+    chg5: number | null;
+    chg20: number | null;
+    netBuy5: number | null;
+    series: { date: string; balance: number | null; netBuy: number | null }[];
+    status: "observed" | "partial" | "missing";
+    market: "CN";
+    market_label: string;
+    unit: "CNY";
+    source: string;
+    source_label: string;
+    source_url: string | null;
+    source_window: [string, string] | null;
+    fetched_at: string | null;
+    as_of: string | null;
+    missing: string[];
+    missing_days: number;
+    coverage: { archived: number; expected: number };
+    metric_states?: Record<string, string>;
+    metrics?: Record<string, LegacyMetricMeta>;
+    retained_metrics?: string[];
+    errors?: Record<string, string>;
+    value_revision?: number | null;
+    last_attempt_at?: string | null;
+    /** 逐字段最终采用的来源；仅同日完整三所合计或可信全国事实。 */
+    flow_sources?: Record<"buy" | "repay" | "net", "exchanges" | "national" | "retained_national" | "conflict" | "missing">;
+    flow_coverage?: Record<"buy" | "repay" | "net", number>;
+    flow_note?: string;
+    net_note?: string;
+    note: string;
+  };
+  valuation_history?: {
+    date: string | null;
+    /** 中证官网总股本口径;peCalc/dyCalc 是计算用股本口径,不混用 */
+    pe: number | null;
+    dy: number | null;
+    peCalc: number | null;
+    dyCalc: number | null;
+    y10: number | null;
+    y10Date: string | null;
+    ey: number | null;
+    dySpread: number | null;
+    eySpread: number | null;
+    series: { date: string; pe: number | null; dy: number | null; y10: number | null }[];
+    status: "observed" | "partial" | "missing";
+    market: "CN";
+    market_label: string;
+    index_code: string;
+    index_name: string;
+    unit_pe: string;
+    unit_yield: string;
+    source: string;
+    source_label: string;
+    source_url: string | null;
+    source_window: [string, string] | null;
+    fetched_at: string | null;
+    as_of: string | null;
+    revision: number | null;
+    missing: string[];
+    missing_days: number;
+    coverage: { archived: number; expected: number };
+    metric_states?: Record<string, string>;
+    metrics?: Record<string, LegacyMetricMeta>;
+    retained_metrics?: string[];
+    errors?: Record<string, string>;
+    value_revision?: number | null;
+    last_attempt_at?: string | null;
     note: string;
   };
   history_flows: LegacyHistoryFlows;
+  public_history?: {
+    day: string;
+    pools: {provider: "BaoStock" | "Dabanke"; limit_up: number; limit_down: number; broken: number;
+      highest_board: number | null; first_base: number | null; first_promoted: number | null; listed_match: number | null}[];
+    coverage: {active: number; matched: number; absent: number; differences: number; empty_trades: number} | null;
+  } | null;
   shortline_history: {
     available: boolean;
     date: string | null;
@@ -307,6 +400,7 @@ export interface DailyReviewLegacyResponse {
     broken_rate: number | null;
     highest_board: number | null;
     boards: { board: number; count: number }[];
+    boards_complete?: boolean;
     promotion_base: number | null;
     promotion_promoted: number | null;
     promotion_rate: number | null;
@@ -318,6 +412,7 @@ export interface DailyReviewLegacyResponse {
     dragon_stocks: number | null;
     dragon_detail_pointer: string | null;
     dragon_detail_available: boolean;
+    sources?: Record<string, unknown>[];
     fetched_at: string | null;
     note: string;
   };

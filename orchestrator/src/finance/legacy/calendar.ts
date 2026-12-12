@@ -5,9 +5,39 @@ import { ServiceError, type ServiceContext } from "../../service.ts";
 const str = (v: unknown) => text(v) ?? "";
 const strs = (v: unknown): string[] => Array.isArray(v) ? v.filter((x):x is string=>typeof x === "string") : [];
 function parsed(v: unknown) { try { return obj(JSON.parse(String(v))); } catch { return {}; } }
-function calendarItems(d: LegacyData, pit: string | null) {
-  const entries = d.all("SELECT event_key,event_group,calendar_date,kind,issuer,content FROM event_calendar_entry",[],"大事日历条目");
-  const history = d.all("SELECT event_key,observed,known_day,source,payload FROM event_calendar_revision ORDER BY event_key,observed",[],"大事日历修订");
+const ENTRY_SQL = "SELECT event_key,event_group,calendar_date,kind,issuer,content FROM event_calendar_entry";
+const HISTORY_SQL = "SELECT event_key,observed,known_day,source,payload FROM event_calendar_revision";
+const historyOrder = " ORDER BY event_key,observed";
+function calendarRows(d: LegacyData, previewDay?: string) {
+  const full = () => ({ entries: d.all(ENTRY_SQL,[],"大事日历条目"), history: d.all(HISTORY_SQL+historyOrder,[],"大事日历修订"), wanted: null });
+  if (!previewDay) return full();
+  // A candidate can have been moved onto/off the selected date. Search all
+  // revisions (and the materialized entry's fallback date), then load complete
+  // histories only for those keys. JSON predicates are evaluated by SQLite;
+  // unrelated payloads never cross into JS or get parsed/materialized there.
+  const entryKeys = d.all(`SELECT event_key FROM event_calendar_entry WHERE calendar_date=? OR
+    CASE WHEN json_valid(content) THEN json_extract(content,'$.day')=? ELSE 0 END`,[previewDay,previewDay],"大事日历条目");
+  const revisionKeys = d.all(`SELECT DISTINCT event_key FROM event_calendar_revision WHERE
+    CASE WHEN json_valid(payload) THEN json_extract(payload,'$.day')=? ELSE 0 END`,[previewDay],"大事日历修订");
+  const wanted = [...new Set([...entryKeys,...revisionKeys].map(row=>String(row.event_key)))];
+  if (!wanted.length) return {entries:[],history:[],wanted};
+  // Keep the existing complete path on exceptional large previews rather than
+  // truncate a day's events or exceed SQLite's parameter limit.
+  if (wanted.length > 500) return full();
+  const where = (keys: string[]) => ` WHERE event_key IN (${keys.map(()=>"?").join(",")})`;
+  const entries = d.all(ENTRY_SQL+where(wanted),wanted,"大事日历条目");
+  const history = d.all(HISTORY_SQL+where(wanted)+historyOrder,wanted,"大事日历修订");
+  const existing = new Set(wanted);
+  const linked = [...new Set([...entries.map(r=>parsed(r.content)),...history.map(r=>parsed(r.payload))]
+    .map(p=>String(p.linked ?? "")).filter(k=>k && !existing.has(k)))];
+  if (linked.length > 500) return full();
+  // Supersession depends on the first visible revision of the linked event,
+  // even if its own date is different or the revision is not yet visible.
+  const related = linked.length ? d.all(HISTORY_SQL+where(linked)+historyOrder,linked,"大事日历修订") : [];
+  return {entries,history:[...history,...related],wanted};
+}
+function calendarItems(d: LegacyData, pit: string | null, previewDay?: string) {
+  const {entries,history,wanted} = calendarRows(d,previewDay);
   type Revision = {p:ReturnType<typeof parsed>;available_from:string|null;observed:string;known_day:string;source:string};
   const versions=new Map<string,Revision[]>();
   for (const r of history) {
@@ -22,7 +52,7 @@ function calendarItems(d: LegacyData, pit: string | null) {
     versions.set(k,a);
   }
   const entryBy = new Map(entries.map(e=>[String(e.event_key),e]));
-  const keys = pit ? [...new Set([...entryBy.keys(),...versions.keys()])] : [...entryBy.keys()];
+  const keys = wanted ?? (pit ? [...new Set([...entryBy.keys(),...versions.keys()])] : [...entryBy.keys()]);
   return keys.flatMap(k=>{
     const e=entryBy.get(k), content=parsed(e?.content);
     const all=versions.get(k) ?? [];
@@ -49,7 +79,7 @@ function calendarItems(d: LegacyData, pit: string | null) {
 }
 
 export function calendarPreview(d: LegacyData, day: string) {
-  const rows=calendarItems(d,day).filter(r=>r.date===day);
+  const rows=calendarItems(d,day,day).filter(r=>r.date===day);
   return {calendar_day_count:rows.length,calendar_top3:rows.slice(0,3).map(({event_key,title,country,topic,time,status,url})=>({event_key,title,country,topic,time,status,url}))};
 }
 

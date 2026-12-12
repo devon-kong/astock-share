@@ -505,7 +505,7 @@ def _em_zt_api(endpoint: str, sort: str, date: str) -> list[dict]:
     rc = d.get("rc")
     if isinstance(rc, int) and rc != 0:
         raise RuntimeError(f"东财{endpoint}返回业务错误 rc={rc}")
-    data = d.get("data") or {}
+    data = d.get("data")
     if not isinstance(data, dict):
         raise RuntimeError(f"东财{endpoint}返回格式不对(data 不是对象)")
     # 🔴 上游对还没有数据的日子(周末 / 节假日 / 开盘前的今天)不报错,而是回最近一个交易日的池子(10-10 周六实测回 10-09 的 69 只)。
@@ -515,9 +515,20 @@ def _em_zt_api(endpoint: str, sort: str, date: str) -> list[dict]:
     if len(q) == 8 and q.isdigit() and len(want) == 8 and want > q:
         raise RuntimeError(f"东财还没有 {want} 的{endpoint}数据(上游最新行情日 {q}):非交易日、还没开盘或数据还没出")
     pool = data.get("pool")
-    if pool is not None and not isinstance(pool, list):
+    if pool is None:
+        if data.get("tc") == 0:
+            return []
+        raise RuntimeError(f"东财{endpoint}没有池明细或明确的零计数")
+    if not isinstance(pool, list):
         raise RuntimeError(f"东财{endpoint}返回格式不对(pool 不是列表)")
-    return pool or []
+    if isinstance(data.get("tc"), int) and data["tc"] != len(pool):
+        raise RuntimeError(f"东财{endpoint}池明细与总数不一致")
+    codes = [str(row.get("c") or "") for row in pool if isinstance(row, dict)]
+    if len(codes) != len(pool) or any(len(c) != 6 or not c.isdigit() for c in codes):
+        raise RuntimeError(f"东财{endpoint}池明细缺少有效证券代码")
+    if len(set(codes)) != len(pool):
+        raise RuntimeError(f"东财{endpoint}证券代码重复，不能据此计算家数和连板分布")
+    return pool
 
 
 def _zt_stat(p: dict) -> str:

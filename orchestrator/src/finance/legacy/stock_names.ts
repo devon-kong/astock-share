@@ -38,6 +38,14 @@ export function stockNames(root: string, day: string) {
         }
       }
     } catch { /* Missing or unusable roster: callers keep the code and null name. */ }
+    // The date is inside each exchange workbook row. A current security master can contain later renames.
+    if (validDay(day)) try {
+      const dated = obj(readJson(path.join(root,"data/raw/dated-names",day+".json")));
+      const source = obj(dated.source);
+      if (dated.day === day && source.provider === "SZSE-security-daily" && archive(root,source)) {
+        for (const [code,value] of Object.entries(obj(dated.names))) add("sz"+code,value);
+      }
+    } catch { /* retain independently verified historical names */ }
     return names;
   });
 }

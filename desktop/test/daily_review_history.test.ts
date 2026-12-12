@@ -80,7 +80,25 @@ test("历史指数中长期位置与逐股资金榜单渲染可复算数值", as
     assert.match(flowText, /\+24\.9 亿/);
     assert.match(flowText, /中际旭创/);
     assert.match(flowText, /124\.0 亿/);
-    assert.match(flowText, /未归档的龙虎榜/);
+    assert.match(flowText, /该日龙虎榜披露读数未归档/);
     assert.match(flowText, /未分类/);
+  });
+});
+
+test("历史复盘独立列出公开样本、真实零、候选覆盖和口径差异", async () => {
+  await withRenderer(async r => {
+    const { HistoricalFlowSection } = await r.load("/src/verticals/finance/components/legacy/DailyReviewLegacyBlocks.tsx");
+    const sample = { day: "2018-05-22", pools: [{ provider: "BaoStock", limit_up: 33, limit_down: 0, broken: 9,
+      highest_board: 4, first_base: 11, first_promoted: null, listed_match: 0 }],
+      coverage: { matched: 1500, active: 2500, absent: 600, differences: 300, empty_trades: 100 } };
+    const render = (day: string) => textOf(r.html(HistoricalFlowSection, { legacy: { ...legacy,
+      meta: { ...legacy.meta, resolved_date: day }, public_history: sample } } as never));
+    const result = render(sample.day);
+    assert.match(result, /沪深非 ST/);
+    assert.match(result, /跌停 0/);
+    assert.match(result, /1 进 2 — \/ 11/);
+    assert.match(result, /价格不同 300/);
+    assert.match(result, /未完全核对/);
+    assert.doesNotMatch(render("2018-05-23"), /独立样本/);
   });
 });

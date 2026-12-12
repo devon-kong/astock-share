@@ -264,7 +264,7 @@ export async function build(argv: readonly string[]): Promise<{ dir: string; zip
   // 1. 源码
   const { keep: files, skipped } = packFiles(sourceFiles(repoRoot));
   // Never broaden git ls-files to include local archives or client credentials.
-  for (const required of ["stock_market/bootstrap.py", "stock_market/pit_snapshot.py", "stock_market/objects.py", "stock_market/sina_incremental.py", "orchestrator/src/finance/legacy/archive.ts", ".agents/skills/data-access/scripts/mcp_raw_store.py", "scripts/migrate-market.py", "orchestrator/src/endpoint_contract.ts", "stock_market/requirements.txt", "orchestrator/src/finance/local_ops.ts", "scripts/market.mts", "scripts/agent.mts", ".agents/skills/personal-market-agent/SKILL.md"]) {
+  for (const required of ["stock_market/bootstrap.py", "stock_market/compact.py", "stock_market/pit_snapshot.py", "stock_market/objects.py", "stock_market/sina_incremental.py", "orchestrator/src/finance/legacy/archive.ts", ".agents/skills/data-access/scripts/mcp_raw_store.py", "scripts/migrate-market.py", "orchestrator/src/endpoint_contract.ts", "stock_market/requirements.txt", "orchestrator/src/finance/local_ops.ts", "scripts/market.mts", "scripts/agent.mts", ".agents/skills/personal-market-agent/SKILL.md"]) {
     if (!files.includes(required)) throw new Error(`免安装源码清单缺少 ${required}；构建只认版本控制中的源码，不会打包未跟踪文件。`);
   }
   if (skipped.length) console.log(`[build] docs/ 下 ${skipped.length} 个中文名的历史记录不进包`);

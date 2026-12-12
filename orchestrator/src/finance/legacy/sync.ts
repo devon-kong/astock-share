@@ -3,6 +3,7 @@ import path from "node:path";
 import { JobDeferred, type JobContext, type JobResult } from "../../notify.ts";
 import { ServiceError, type ServiceContext } from "../../service.ts";
 import { LegacyData, accessible, chinaDay, choice, invalidateLegacyCache, num, obj, runProcess, shiftDay, text, validDay } from "./db.ts";
+import { retryPendingCloseFacts } from "../review_snapshot.ts";
 import { claimSync, readSyncState } from "./sync_lock.ts";
 
 const SCOPES = ["market_close", "post_disclosure", "all"] as const;
@@ -92,6 +93,9 @@ function taskPlan(scope: SyncScope, closeDay: string, latest: string | null, asO
     cmd("margin","融资买入与净买入",["-c",financeCode,shiftDay(disclosureDay,-10),disclosureDay],6),
     cmd("connect_close","互联互通收盘",["-m","stock_market.connect_close",disclosureDay],5),
     cmd("event_calendar","中美官方大事与解禁快照",["-m","stock_market.event_calendar","--as-of",asOf,"--no-render"],12),
+    // 两融余额与沪深300估值写 vra_review_close;首次/停机补源窗口内的缺日,
+    // 平时回看 10 天。值、采集状态/错误按日去重，指标值 revision 只随源值变化。
+    cmd("margin_valuation","两融余额与沪深300估值",["-m","stock_market.margin_valuation","sync","--day",disclosureDay,"--lookback","10"],8),
   ];
   return scope === "market_close" ? close : scope === "post_disclosure" ? disclosure : [...close,...disclosure];
 }
@@ -128,6 +132,10 @@ export function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Opt
     const tasks = opts.flowDay
       ? [cmd("stock_flow",`${opts.flowDay} 逐股与行业资金`,["-c",stockFlow,opts.flowDay,opts.flowDay,"force"],12)]
       : taskPlan(scope,day,old.db_latest_day,today,disclosureDay,flowLatest);
+    if (!opts.flowDay) tasks.push(cmd("review_facts","已收盘短线快照归档",["-m","stock_market.review_facts","--day",day,
+      "--replay-snapshots",path.join(ctx.dataRoot,"snapshots"),"--saved-close",path.join(ctx.dataRoot,"shortline","review-close.json"),"--db",p.paths.sqlite,"--rolling"],8));
+    if (!opts.flowDay) tasks.push(cmd("review_quality","复盘逐项查缺",["-m","stock_market.review_queue","--through",day,"--shortline-root",ctx.dataRoot,
+      ...(scope === "market_close" ? [] : ["--retry"])],15));
     const state: StatusFile = { current_scope:scope,last_run_at:now.toISOString(),last_ok_at:null,last_error:null,db_latest_day:old.db_latest_day,running:true,
       tasks:tasks.map(({id,label})=>({id,label,status:"skipped",started_at:null,finished_at:null,exit_code:null,summary:"等待运行"})) };
     const lease = claimSync(p.syncFile, previous => {
@@ -135,12 +143,13 @@ export function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Opt
       return state;
     });
     if (!lease) return response(false,true,"同步锁已被占用",marketSyncStatus(ctx));
+    if (!opts.flowDay) retryPendingCloseFacts(ctx);
     const promise = (async () => {
       try {
         let nonTradingDay = false;
         for (const [i,t] of tasks.entries()) {
           const s = state.tasks[i]!;
-          if (nonTradingDay && ["daily_breadth","daily_structure","stock_flow"].includes(t.id)) {
+          if (nonTradingDay && ["daily_breadth","daily_structure","stock_flow","review_facts","review_quality"].includes(t.id)) {
             s.summary = "指定日期不是 A 股交易日";
             continue;
           }

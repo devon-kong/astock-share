@@ -14,7 +14,9 @@ from hashlib import sha256
 import json
 import sqlite3
 import sys
-from datetime import date
+import subprocess
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
@@ -217,56 +219,252 @@ def build_close_json(path: Path, day: str) -> dict[str, Any]:
     raw = json.loads(path.read_text())
     if raw.get("version") != 1 or raw.get("day") != day or not isinstance(raw.get("page"), dict):
         raise ValueError(f"{day}: 收盘包版本/日期不符")
-    blocks = {b.get("id"): b for b in raw["page"].get("blocks") or [] if isinstance(b, dict)}
-    for key in ("sentiment", "zt_pool", "yzt", "dragon"):
-        block = blocks.get(key)
-        if block and block.get("status") not in ("ok", "partial"):
-            raise ValueError(f"{day}: {key} 块状态为 {block.get('status')}，不能作为完整来源")
-    for key in ("sentiment", "zt_pool", "yzt"):
-        block = blocks.get(key)
-        if block and not _periods_ok(block.get("envelope") or {}, day):
-            raise ValueError(f"{day}: {key} 块含非同日 evidence")
-    zt_extra = (blocks.get("zt_pool") or {}).get("envelope", {}).get("extra") or {}
-    if zt_extra.get("date") not in (None, day):
-        raise ValueError(f"{day}: 涨停池 extra.date={zt_extra.get('date')} 与收盘包日期不符")
-    sent = _fields(blocks.get("sentiment", {}).get("envelope") or {})
-    zt = blocks.get("zt_pool") or {}
-    zt_fields = _fields(zt.get("envelope") or {})
-    limit_up, broken, limit_down = _int(sent.get("limit_up_count")), _int(sent.get("break_board_count")), _int(sent.get("limit_down_count"))
-    if limit_up is None or broken is None or limit_down is None:
-        raise ValueError(f"{day}: 收盘包缺少涨停/炸板/跌停计数")
-    if _int(zt_fields.get("limit_up_pool_count")) not in (None, limit_up):
-        raise ValueError(f"{day}: 收盘包涨停池与计数不一致")
-    yzt = blocks.get("yzt") or {}
-    yzt_values = _pool_changes(yzt.get("envelope") or {})
-    dragon = _fields((blocks.get("dragon") or {}).get("envelope") or {})
-    dragon_status = (blocks.get("dragon") or {}).get("status")
-    dragon_rows = _int(dragon.get("dragon_tiger_market_count"))
-    dragon_stocks = _int(dragon.get("dragon_tiger_market_stocks"))
-    if dragon_status == "partial" and not dragon_rows:
-        dragon_rows = dragon_stocks = None
-    boards = _boards(zt.get("envelope") or {})
-    if boards and sum(boards.values()) != limit_up:
-        raise ValueError(f"{day}: 收盘包连板分布 {sum(boards.values())} 与涨停池 {limit_up} 不一致")
+    return build_close_package(raw, day)
+
+
+def _trusted_block(key: str, block: dict[str, Any], day: str) -> bool:
+    env = block.get("envelope") or {}
+    if _day(env) != day or not _periods_ok(env, day):
+        return False
+    if block.get("status") == "ok":
+        return True
+    if block.get("status") != "partial":
+        return False
+    extra = env.get("extra") or {}
+    if key == "daily":
+        return extra.get("settled") is True
+    if key in ("zt_pool", "yzt"):
+        field = "limit_up_pool_count" if key == "zt_pool" else "yesterday_limit_up_pool_count"
+        total = _int(extra.get("rows_total"))
+        return total is not None and total > 0 and total == _int(_fields(env).get(field))
+    # Partial dragon counts may be zero because the source has not disclosed
+    # yet or may reflect an incomplete response. Never publish such counts.
+    return False
+
+
+def build_close_package(raw: dict[str, Any], day: str) -> dict[str, Any]:
+    """Each observed module contributes independently, with explicit same-day evidence."""
+    blocks = {}
+    for block in raw["page"].get("blocks") or []:
+        if not isinstance(block, dict):
+            continue
+        key = block.get("id")
+        if key in ("sentiment", "zt_pool", "yzt", "dragon", "daily") and _trusted_block(key, block, day):
+            blocks[key] = block
+    def envelope(key: str) -> dict[str, Any]:
+        return blocks.get(key, {}).get("envelope") or {}
+
+    def count(value: Any) -> int | None:
+        n = _num(value)
+        return int(n) if n is not None and n >= 0 and n.is_integer() else None
+
+    sent, zt, yzt, dragon, daily = (envelope(k) for k in ("sentiment", "zt_pool", "yzt", "dragon", "daily"))
+    sf, zf, yf, df, cf = map(_fields, (sent, zt, yzt, dragon, daily))
+    limit_up = count(sf.get("limit_up_count"))
+    pool_count = count(zf.get("limit_up_pool_count"))
+    if limit_up is None:
+        limit_up = pool_count if pool_count is not None else count(cf.get("limit_up_count"))
+    broken, limit_down = count(sf.get("break_board_count")), count(sf.get("limit_down_count"))
+    boards = _boards(zt)
+    if pool_count != limit_up or pool_count is None or sum(boards.values()) != pool_count:
+        boards = {}
+    highest = max((int(x) for x in boards), default=None)
+    if pool_count == 0 and limit_up == 0:
+        highest = 0
+    if highest is None and count(cf.get("limit_up_count")) == limit_up:
+        highest = count(cf.get("ladder_highest"))
+    yzt_values = _pool_changes(yzt)
+    yzt_count = count(yf.get("yesterday_limit_up_pool_count"))
+    daily_sample = count(cf.get("money_effect_sample"))
+    sample = yzt_count if yzt_count is not None else daily_sample
+    complete_yzt = yzt_count is not None and len(yzt_values) == yzt_count
+    denom = limit_up + broken if limit_up is not None and broken is not None else None
+    dragon_refs = sorted({ev["raw_ref"] for ev in dragon.get("evidence") or [] if isinstance(ev, dict) and isinstance(ev.get("raw_ref"), str)})
+    sources = []
+    for key, block in blocks.items():
+        env = envelope(key)
+        refs = sorted({ev["raw_ref"] for ev in env.get("evidence") or [] if isinstance(ev, dict) and isinstance(ev.get("raw_ref"), str)})
+        sources.append({"kind": key, "endpoint": env.get("script"), "status": block.get("status"),
+                        "fetched_at": env.get("fetched_at"), "raw_refs": refs, **({"snapshot": block["snapshot"]} if "snapshot" in block else {})})
     payload = {
         "schema": 1, "date": day, "source": "eastmoney+calc", "fetched_at": str(raw.get("saved_at") or ""),
         "limit_up": limit_up, "limit_down": limit_down, "broken": broken,
-        "broken_rate": round(broken / (limit_up + broken), 6) if limit_up + broken else None,
-        "seal_rate": round(limit_up / (limit_up + broken), 6) if limit_up + broken else None,
-        "highest_board": max((int(x) for x in boards), default=None),
-        "boards": boards,
-        "money_effect_sample": len(yzt_values) if yzt_values else None,
-        "money_effect_avg_ret": _mean(yzt_values), "money_effect_median_ret": _median(yzt_values), "deep_loss5": None,
-        "promotion_base": None, "promotion_promoted": None, "promotion_rate": None,
-        "dragon_rows": dragon_rows if dragon_rows else None,
-        "dragon_stocks": dragon_stocks if dragon_stocks else None,
-        "dragon_detail_pointer": None,
-        "dragon_detail_available": False,
-        "sources": [{"kind": k, "status": blocks.get(k, {}).get("status"), "fetched_at": (blocks.get(k, {}).get("envelope") or {}).get("fetched_at")}
-                    for k in ("sentiment", "zt_pool", "yzt", "dragon") if k in blocks],
+        "broken_rate": round(broken / denom, 6) if denom and broken is not None else None,
+        "seal_rate": round(limit_up / denom, 6) if denom and limit_up is not None else None,
+        "highest_board": highest, "boards": boards,
+        "money_effect_sample": sample,
+        "money_effect_avg_ret": _mean(yzt_values) if complete_yzt else None,
+        "money_effect_median_ret": _median(yzt_values) if complete_yzt else (_num(cf.get("money_effect_median_ret")) if daily_sample == sample else None),
+        "deep_loss5": count(cf.get("loss_deep5_count")),
+        "promotion_base": count(cf.get("promotion_base")), "promotion_promoted": count(cf.get("promotion_promoted")),
+        "promotion_rate": _num(cf.get("promotion_rate")),
+        "dragon_rows": count(df.get("dragon_tiger_market_count")), "dragon_stocks": count(df.get("dragon_tiger_market_stocks")),
+        "dragon_detail_pointer": dragon_refs[0] if dragon_refs else None, "dragon_detail_available": bool(dragon_refs),
+        "sources": sources,
     }
+    if not any(payload[k] is not None for k in ("limit_up", "limit_down", "broken", "highest_board", "money_effect_sample", "promotion_base", "dragon_rows", "dragon_stocks")):
+        raise ValueError(f"{day}: 没有可归档的同日短线读数")
     payload["digest"] = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return payload
+
+
+def replay_snapshots(snapshot_dir: Path, db_path: Path, through: str, close_json: Path | None = None) -> dict[str, Any]:
+    """Replay locally retained, date-verified post-close captures during routine sync."""
+    with sqlite3.connect(db_path) as db:
+        sessions = {r[0] for r in db.execute("SELECT day FROM calendar_day WHERE calendar_code='SSE' AND session IN ('full','half') AND day<=?", (through,))}
+    selected: dict[str, dict[str, dict[str, Any]]] = {}
+    aliases = {"zt": "zt_pool", **{k: k for k in ENDPOINTS if k != "zt"}}
+    def consider(day: str, block: dict[str, Any], stamp: str) -> None:
+        if day not in sessions or not _trusted_block(block["id"], block, day):
+            return
+        try:
+            at = datetime.fromisoformat(stamp)
+            if at.tzinfo is None or at.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M") < day + " 15:35":
+                return
+        except (ValueError, TypeError):
+            return
+        prev = selected.setdefault(day, {}).get(block["id"])
+        if prev is None or stamp >= prev["_stamp"]:
+            selected[day][block["id"]] = {**block, "_stamp": stamp}
+    for key, endpoint in ENDPOINTS.items():
+        for file in snapshot_dir.glob(endpoint + "*.json"):
+            env = _envelope(file)
+            if env and (env.get("script") or env.get("endpoint")) == endpoint:
+                consider(_day(env) or "", {"id": aliases[key], "status": env.get("status"), "envelope": env, "snapshot": file.name}, str(env.get("fetched_at") or ""))
+    # Completed captures from an interrupted rolling run are already durable.
+    work = db_path.parent / "raw" / "shortline-sync"
+    floor = (date.fromisoformat(through) - timedelta(days=29)).isoformat()
+    for file in work.glob("*/fetch/*.json"):
+        if not floor <= file.parent.parent.name <= through:
+            continue
+        key = next((k for k, endpoint in ENDPOINTS.items() if file.stem == endpoint), None)
+        if key is None:
+            continue
+        try:
+            env = json.loads(file.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(env, dict) or env.get("script") != ENDPOINTS[key]:
+            continue
+        day = file.parent.parent.name
+        prefix = file.parent.parent.relative_to(db_path.parent).as_posix()
+        for ev in env.get("evidence") or []:
+            if isinstance(ev, dict) and isinstance(ev.get("raw_ref"), str) and ev["raw_ref"].startswith("raw/"):
+                ev["raw_ref"] = prefix + "/" + ev["raw_ref"]
+        consider(day, {"id": aliases[key], "status": env.get("status"), "envelope": env,
+                       "snapshot": file.relative_to(db_path.parent).as_posix()}, str(env.get("fetched_at") or ""))
+    skipped = []
+    if close_json and close_json.is_file():
+        try:
+            raw = json.loads(close_json.read_text())
+            if raw.get("version") == 1:
+                for block in raw.get("page", {}).get("blocks") or []:
+                    if block.get("id") in ("sentiment", "zt_pool", "yzt", "dragon"):
+                        consider(raw.get("day", ""), block, str(raw.get("saved_at") or ""))
+        except (OSError, ValueError, AttributeError) as exc:
+            skipped.append(f"收盘包不可读取: {exc}")
+    written = 0
+    for day, blocks in sorted(selected.items()):
+        try:
+            facts = build_close_package({"saved_at": max(b["_stamp"] for b in blocks.values()), "page": {"blocks": list(blocks.values())}}, day)
+        except ValueError as exc:
+            skipped.append(str(exc))
+            continue
+        written += int(publish(db_path, facts, content_only=True, fill_only=True)["written"])
+    return {"days": len(selected), "written": written, "skipped": skipped}
+
+
+def _missing_endpoints(facts: dict[str, Any]) -> list[str]:
+    def missing(*fields: str) -> bool:
+        return any(facts.get(k) is None for k in fields)
+    result = []
+    if missing("promotion_base", "promotion_promoted", "deep_loss5") or (facts.get("money_effect_sample") != 0 and missing("money_effect_median_ret")):
+        result.append("daily")
+    if missing("limit_up", "limit_down", "broken"):
+        result.append("sentiment")
+    if missing("highest_board", "limit_up") or (facts.get("limit_up", 0) and not facts.get("boards")):
+        result.append("zt")
+    if missing("money_effect_sample") or (facts.get("money_effect_sample", 0) and missing("money_effect_avg_ret", "money_effect_median_ret")):
+        result.append("yzt")
+    if missing("dragon_rows", "dragon_stocks") or (facts.get("dragon_rows", 0) and not facts.get("dragon_detail_pointer")):
+        result.append("dragon")
+    # The single live close package rolls over. Keep a dated envelope for
+    # each pool even if its counts were already saved without durable refs.
+    for endpoint, aliases in (("sentiment", {"sentiment"}), ("zt", {"zt", "zt_pool"}), ("yzt", {"yzt"})):
+        sources = [r for r in facts.get("sources", []) if isinstance(r, dict) and r.get("kind") in aliases]
+        if sources and endpoint not in result and not any(r.get("raw_refs") and r.get("snapshot") for r in sources):
+            result.append(endpoint)
+    return result
+
+
+def _capture_endpoint(key: str, day: str, directory: Path) -> dict[str, Any]:
+    endpoint = ENDPOINTS[key]
+    args = {"trade_date": day} if key == "dragon" else {"date": day if key == "daily" else day.replace("-", "")}
+    script = Path(__file__).resolve().parents[1] / ".agents/skills/data-access/scripts/fetch_endpoint.py"
+    directory.mkdir(parents=True, exist_ok=True)
+    envelope_path = directory / "fetch" / (endpoint + ".json")
+    # An interrupted request must never replay a previous envelope as a new success.
+    envelope_path.unlink(missing_ok=True)
+    proc = subprocess.run([sys.executable, str(script), "--endpoint", endpoint, "--args", json.dumps(args),
+                           "--out-dir", str(directory), "--timeout", "20"], capture_output=True, timeout=40)
+    if proc.returncode != 0 or not envelope_path.exists():
+        raise ValueError(f"{endpoint}: 未返回采集信封 ({proc.returncode})")
+    return json.loads(envelope_path.read_text())
+
+
+def sync_recent(db_path: Path, through: str, *, fetch=_capture_endpoint, limit: int = 2) -> dict[str, Any]:
+    """Rotate recent missing sessions across routine refreshes, using registered date-capable endpoints."""
+    floor = (date.fromisoformat(through) - timedelta(days=29)).isoformat()
+    with sqlite3.connect(db_path) as db:
+        sessions = [r[0] for r in db.execute("SELECT day FROM calendar_day WHERE calendar_code='SSE' AND session IN ('full','half') AND day BETWEEN ? AND ? ORDER BY day", (floor, through))]
+        exists = db.execute("SELECT 1 FROM sqlite_schema WHERE name='vra_review_close'").fetchone()
+        existing = {d: json.loads(p) for d, p in db.execute("SELECT trade_date,payload FROM vra_review_close WHERE kind=? AND trade_date BETWEEN ? AND ?", (KIND, floor, through))} if exists else {}
+    work = db_path.parent / "raw" / "shortline-sync"
+    attempts_file = work / "attempts.json"
+    try:
+        attempts = json.loads(attempts_file.read_text())
+    except (OSError, ValueError):
+        attempts = {}
+    attempts = {k: v for k, v in attempts.items() if floor <= k <= through}
+    missing_days = [d for d in sessions if _missing_endpoints(existing.get(d, {}))]
+    # First fill the newest session, then rotate other incomplete sessions.
+    # Failed endpoints are retried in later runs without starving other dates.
+    priority = [d for d in missing_days if d == through]
+    remaining = sorted((d for d in missing_days if d != through), key=lambda d: (attempts.get(d, ""), d))
+    results = []
+    aliases = {"zt": "zt_pool", **{k: k for k in ENDPOINTS if k != "zt"}}
+    for day in (priority + remaining)[:limit]:
+        blocks, errors = [], {}
+        directory = work / day
+        for key in _missing_endpoints(existing.get(day, {})):
+            try:
+                env = fetch(key, day, directory)
+                block = {"id": aliases[key], "status": env.get("status"), "envelope": env}
+                if not _trusted_block(aliases[key], block, day):
+                    raise ValueError(f"{key}: {env.get('status')} / 非同日或数据不完整")
+                prefix = directory.relative_to(db_path.parent).as_posix()
+                for ev in env.get("evidence") or []:
+                    if isinstance(ev, dict) and isinstance(ev.get("raw_ref"), str) and ev["raw_ref"].startswith("raw/"):
+                        ev["raw_ref"] = prefix + "/" + ev["raw_ref"]
+                blocks.append({**block, "snapshot": prefix + "/fetch/" + ENDPOINTS[key] + ".json"})
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                errors[key] = str(exc)[:300]
+        if blocks:
+            try:
+                facts = build_close_package({"saved_at": max(str(b["envelope"].get("fetched_at") or "") for b in blocks), "page": {"blocks": blocks}}, day)
+                result = publish(db_path, facts, content_only=True, fill_only=True)
+            except ValueError as exc:
+                result = {"date": day, "written": False, "reason": str(exc)}
+        else:
+            result = {"date": day, "written": False, "reason": "没有同日有效源"}
+        results.append({**result, "errors": errors})
+        attempts[day] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
+        work.mkdir(parents=True, exist_ok=True)
+        tmp = attempts_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(attempts, ensure_ascii=False))
+        tmp.replace(attempts_file)
+    return {"window": [floor, through], "incomplete_days": len(missing_days), "attempted": results}
+
 
 def ensure_revision_triggers(db_path: Path) -> None:
     """Monotonic per-day revision for every stock/quality row mutation."""
@@ -290,11 +488,6 @@ def ensure_revision_triggers(db_path: Path) -> None:
         db.commit()
     finally:
         db.close()
-
-
-def _db_signature(db_path: Path) -> str:
-    st = db_path.stat()
-    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
 
 
 def build_flow_day(db_path: Path, day: str) -> dict[str, Any]:
@@ -370,7 +563,7 @@ def build_flow_day(db_path: Path, day: str) -> dict[str, Any]:
                       "amount": g["amount"]})
     u = unknown.get(day, {"count": 0, "amount": 0.0})
     both = "SSE_A" in valid and "SZSE_A" in valid
-    return {"schema": 1, "date": day, "db_stat": _db_signature(db_path),
+    return {"schema": 1, "date": day,
             "data_sig": [sig[0], sig[1], sig[2]], "revision": revision[0] if revision else 0,
             "breadth": breadth, "industries": items,
             "combinedMedian": med(combined) if both else None,
@@ -562,6 +755,14 @@ def publish_flow_day(db_path: Path, day: str) -> dict[str, Any]:
                 last_reason = "revision changed"
                 continue
             old = db.execute("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='flow_day'", (day,)).fetchone()
+            # Legacy file timestamps change on unrelated commits. The per-day
+            # revision and signature above guard the content being published.
+            if old and old[0] != body and '"db_stat":' in old[0]:
+                previous = json.loads(old[0])
+                previous.pop("db_stat", None)
+                if previous == payload:
+                    db.execute("COMMIT")
+                    return {"date": day, "written": False, "reason": "identical"}
             if old and old[0] == body:
                 db.execute("COMMIT"); return {"date": day, "written": False, "reason": "identical"}
             db.execute("INSERT INTO vra_review_close VALUES (?,?,?) ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload",
@@ -576,7 +777,7 @@ def publish_flow_day(db_path: Path, day: str) -> dict[str, Any]:
             db.close()
     raise RuntimeError(f"{day}: {last_reason}; 重试后仍未取得一致快照")
 
-def _merge(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+def _merge(old: dict[str, Any], new: dict[str, Any], *, fill_only: bool = False) -> dict[str, Any]:
     if old.get("date") != new.get("date"):
         raise ValueError("不能跨日合并事实")
     old_time = str(old.get("fetched_at") or "")
@@ -589,20 +790,39 @@ def _merge(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
             continue
         if value is None:
             continue
-        if key == "boards" and not value:
+        if key == "boards" and (not value or (fill_only and old.get("limit_up") is not None and sum(value.values()) != old["limit_up"])):
             continue
-        if new_time >= old_time or old.get(key) is None:
+        if fill_only and key in ("highest_board", "boards") and old.get("limit_up") is not None and new.get("limit_up") not in (None, old["limit_up"]):
+            continue
+        if fill_only and key in ("broken_rate", "seal_rate") and any(old.get(k) is not None and new.get(k) not in (None,old[k]) for k in ("limit_up","broken")):
+            continue
+        if fill_only and key in ("money_effect_avg_ret", "money_effect_median_ret", "deep_loss5") and old.get("money_effect_sample") is not None and new.get("money_effect_sample") not in (None, old["money_effect_sample"]):
+            continue
+        # 缺龙虎榜的包会把 available 写成 False;False 不是“新事实”,不能擦掉已补齐的 True。
+        if key == "dragon_detail_available" and value is False and old.get(key) is True:
+            continue
+        if (not fill_only and new_time >= old_time) or old.get(key) is None or (key == "boards" and not old.get(key)) or (key == "dragon_detail_available" and not old.get(key)):
             merged[key] = value
+    filled = any(merged.get(k) != old.get(k) for k in new if k not in ("digest", "sources", "date", "schema", "fetched_at", "source"))
     merged["schema"] = max(int(old.get("schema") or 0), int(new.get("schema") or 0))
     merged["source"] = new.get("source") or old.get("source")
     merged["fetched_at"] = max(old_time, new_time)
     sources = {}
-    for item in [*(old.get("sources") or []), *(new.get("sources") or [])]:
+    old_sources = old.get("sources") or []
+    old_ref_kinds = {x.get("kind") for x in old_sources if isinstance(x, dict) and x.get("raw_refs") and (x.get("snapshot") or x.get("kind") not in ("sentiment", "zt_pool", "yzt"))}
+    new_sources = [x for x in new.get("sources") or [] if not fill_only or filled or (isinstance(x, dict) and x.get("raw_refs") and x.get("kind") not in old_ref_kinds)]
+    for item in [*old_sources, *new_sources]:
         if not isinstance(item, dict):
             continue
         key = (item.get("kind"), item.get("endpoint"), item.get("snapshot"))
         previous = sources.get(key)
         if previous is None or str(item.get("fetched_at") or "") >= str(previous.get("fetched_at") or ""):
+            # A partial later packet must not detach preserved fields from their original evidence.
+            if previous and previous.get("raw_refs"):
+                if fill_only:
+                    item = {**item, "raw_refs": sorted(set(previous["raw_refs"]) | set(item.get("raw_refs") or []))}
+                elif not item.get("raw_refs"):
+                    item = {**item, "raw_refs": previous["raw_refs"]}
             sources[key] = item
     merged["sources"] = sorted(sources.values(), key=lambda x: (str(x.get("kind")), str(x.get("fetched_at"))))
     merged["digest"] = hashlib.sha256(json.dumps({k: v for k, v in merged.items() if k != "digest"},
@@ -610,7 +830,7 @@ def _merge(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def publish(db_path: Path, facts: dict[str, Any]) -> dict[str, Any]:
+def publish(db_path: Path, facts: dict[str, Any], *, content_only: bool = False, fill_only: bool = False) -> dict[str, Any]:
     if facts.get("schema") != 1 or not isinstance(facts.get("date"), str) or len(facts["date"]) != 10:
         raise ValueError("事实 schema/日期无效")
     db = sqlite3.connect(db_path)
@@ -629,7 +849,12 @@ def publish(db_path: Path, facts: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("已有压缩事实格式无效，拒绝覆盖")
         if old is not None and old.get("date") != facts["date"]:
             raise ValueError("已有压缩事实日期不符，拒绝覆盖")
-        merged = facts if old is None else _merge(old, facts)
+        merged = facts if old is None else _merge(old, facts, fill_only=fill_only)
+        if content_only and old is not None:
+            from stock_market.shortline_backfill import needs_update
+            if not needs_update(old, merged):
+                db.execute("COMMIT")
+                return {"date": facts["date"], "written": False, "reason": "identical-content"}
         body = json.dumps(merged, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         if old is not None and old_row[0] == body:
             db.execute("COMMIT")
@@ -652,8 +877,16 @@ def main(argv: list[str] | None = None) -> int:
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--snapshots", type=Path)
     src.add_argument("--close-json", type=Path)
+    src.add_argument("--replay-snapshots", type=Path)
+    p.add_argument("--saved-close", type=Path)
+    p.add_argument("--rolling", action="store_true")
     p.add_argument("--db", required=True, type=Path)
     a = p.parse_args(argv)
+    if a.replay_snapshots is not None:
+        replay = replay_snapshots(a.replay_snapshots, a.db, a.day.isoformat(), a.saved_close)
+        rolling = sync_recent(a.db, a.day.isoformat()) if a.rolling else None
+        print(json.dumps({"replay": replay, "rolling": rolling}, ensure_ascii=False))
+        return 2 if rolling and any(row["errors"] or row.get("reason") == "没有同日有效源" for row in rolling["attempted"]) else 0
     try:
         facts = build_close_json(a.close_json, a.day.isoformat()) if a.close_json else build(a.snapshots, a.day.isoformat())
     except ValueError as exc:

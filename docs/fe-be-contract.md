@@ -25,7 +25,7 @@
        db_latest_day: string | null; // market.sqlite 最新交易日 YYYY-MM-DD
        requested_date: string | null;
        resolved_date: string | null; // 实际落到的交易日 YYYY-MM-DD
-       is_historical: boolean;       // resolved_date 是否早于最新交易日或用户主动选定历史日
+       is_historical: boolean;       // 每日复盘按显式请求日早于上海今天；其他视图按 resolved_date 早于最新交易日
        sync_last_ok_at: string | null;
        gaps: string[];               // 降级或数据缺口提示
      }
@@ -39,6 +39,8 @@
 
 ### `GET /view/market_sync`
 返回历史库可用性、各表覆盖范围与增量同步任务状态。
+
+同步状态中的 `review_quality` 单独报告目标日缺口、待披露和历史积压。失败时保留其他已核验子项。见[检查规则](review-quality.md)。
 
 页面轮询使用 `?coverage=0`，此时 `coverage` 为空数组，可省去大表覆盖统计。省略参数时返回完整覆盖统计。最新视图的刷新通过 `POST /view/market_sync` 启动 `market_close`；资金流向页选定历史日时，刷新会携带 `flow_date` 补取该日逐股资金；每日复盘的历史日刷新重读已归档数据。同步分项完成后，页面重读已发布的归档。
 
@@ -99,7 +101,7 @@ export interface MarketSyncTriggerResult {
 ## 2. 视图 2：`daily_review_legacy`（M2）
 
 ### `GET /view/daily_review_legacy?date=YYYY-MM-DD&market=ALL|SSE|SZSE|BSE`
-- `date` 可省略（默认 `db_latest_day`）；若传入非交易日，自动回退至 `<= date` 的最近交易日并在 `meta.gaps` 说明。
+- `date` 可省略（默认 `db_latest_day`，保留实时页契约），显式上海今天亦为实时页；显式早于上海今天的日期为历史态，即使该日仍是库尾。若非交易日或归档滞后，回退至最近 `<= date` 的已归档交易日，原请求保留，按解析日逐模块取数；在 `meta.gaps` 说明。未来日期返回 400。
 - `market` 默认 `ALL`。
 
 ```ts
@@ -224,7 +226,7 @@ export interface LegacyHistoryFlows {
   available: boolean;
   source: "stock_archive";
   amount_source: "sina_moneyflow";            // 四档金额/净额：新浪
-  return_source: "eastmoney_change_rate";     // 逐股涨跌幅：东财 RPT_VALUEANALYSIS_DET.CHANGE_RATE
+  return_source: "eastmoney_change_rate";     // 兼容字段。主源为东财 CHANGE_RATE，历史补证见 valuation_snapshot_id
   stocks: number; industries: number; unclassified: number;
   unclassified_amount: number | null;         // 未分类/空行业金额；不进具名行业排名
   amount: number | null;              // 逐股四档成交额合计（元，含未分类）
@@ -233,7 +235,7 @@ export interface LegacyHistoryFlows {
   amount_coverage_pct: number | null;// 逐股合计 / 官方成交额；可 >100，不据此调整
   classified_coverage_pct: number | null; // 具名行业合计 / 官方成交额
   valid_scopes: string[];             // 当日涨跌幅审计通过、可用的 scope
-  buckets: { key: number; label: string; count: number }[]; // 保留 23 键；11/-11 为 0，前端只展示 21 档，独立池另列
+  buckets: { key: number; label: string; count: number | null }[]; // 保留 23 键；11/-11 及无样本时为 null，前端只展示 21 档，独立池另列
   bucket_covered: number;             // 可计算涨跌幅档的股票数
   bucket_unknown: number;             // 缺审计/空涨跌幅的股票数
   limit_pool_available: boolean;      // 独立涨停/跌停池是否可用；不表示已与 21 档互斥去重
@@ -283,7 +285,7 @@ export interface DailyReviewLegacyResponse {
   stock_dist: {
     // source 指中位数/±3% 的来源；counts_source 指涨跌家数来源。两者可不同：
     // 2026-12-09 的中位数来自收盘补充归档，涨跌家数来自已审计逐股归档。
-    // stock_archive 的涨跌幅来自东财 CHANGE_RATE（独立日行情），金额来自新浪。
+    // stock_archive 的涨跌幅优先用东财 CHANGE_RATE，历史缺项需用同期名册、独立日线和交易状态核对。金额来自新浪。
     source: "official" | "stock_archive" | null;
     counts_source: "official" | "stock_archive" | null;
     return_source: "eastmoney_change_rate" | null;
@@ -301,11 +303,83 @@ export interface DailyReviewLegacyResponse {
   };
   margin_history: {
     date: string | null;
-    scopes: number;                  // 有融资披露的交易所数，最多 3
+    scopes: number;                  // 正确且唯一的 SSE/SZSE/BSE 行数，最多 3；逐字段有效数见 flow_coverage
     buy: number | null;              // 融资买入（元）
     repay: number | null;            // 融资偿还（元）
-    net: number | null;              // 融资净买入（元）
-    note: string;
+    net: number | null;              // 融资净买入（元）；与余额分开，不一致时不展示
+    balance: number | null;          // 全市场（沪深京）两融余额（元），东财 RPTA_RZRQ_LSHJ
+    financing: number | null;        // 融资余额（元）
+    short: number | null;            // 融券余额（元）
+    financingBuy: number | null;     // 与 buy 同一最终口径（元），非未经核对的全国原始值
+    floatPct: number | null;         // 融资余额占流通市值（%）
+    chg5: number | null;             // 与 5 个交易日前余额的差（元），只按交易日
+    chg20: number | null;            // 与 20 个交易日前余额的差（元），只按交易日
+    netBuy5: number | null;          // 近 5 个交易日融资净买入合计（元），缺一天即 null
+    series: { date: string; balance: number | null; netBuy: number | null }[]; // 近 60 个交易日，缺日为 null
+    status: "observed" | "partial" | "missing";
+    market: "CN"; market_label: string; unit: "CNY";
+    source: string; source_label: string; source_url: string | null;
+    source_window: [string, string] | null; // 最近有效归档所记的滚动数据源窗口；不由所选日的旧记录推断
+    fetched_at: string | null; as_of: string | null;
+    missing: string[]; missing_days: number;
+    coverage: { archived: number; expected: number };
+    // 同日同指标保留:state=observed 本次成功;retained 本次失败/缺行,
+    // value 沿用同一交易日上次成功值;last_attempt 记错误与尝试日。
+    metric_states?: Record<string, string>;
+    metrics?: Record<string, {
+      value: number | null; state: string; revision: number;
+      observed_at?: string | null; source?: string; source_url?: string | null;
+      source_refs?: unknown[];
+      last_attempt?: { at?: string | null; day?: string | null; state?: string | null; error?: string | null };
+      retained_since?: string | null; previous_value?: number | null; previous_observed_at?: string | null;
+      companions?: Record<string, string | null>;
+    }>;
+    retained_metrics?: string[];     // 本次失败/缺行、沿用上次同日值的指标
+    errors?: Record<string, string>;
+    value_revision?: number | null;  // 指标值最大修订号;不会因采集失败递增
+    last_attempt_at?: string | null;
+    flow_sources: Record<"buy" | "repay" | "net", "exchanges" | "national" | "retained_national" | "conflict" | "missing">;
+    flow_coverage: Record<"buy" | "repay" | "net", number>; // 三所正确、唯一、有效字段数；重复/未知所拒绝合计
+    flow_note: string;               // 每字段披露范围、最终来源和缺口；序列与单日用同一裁决规则
+    net_note: string;                // 主卡净买入精简说明
+    note: string;                    // 缺日/窗口边界/retained/源内校验说明
+  };
+  valuation_history: {
+    date: string | null;
+    pe: number | null;               // 中证 000300 总股本口径 P/E1
+    dy: number | null;               // 总股本口径 D/P1（%）
+    peCalc: number | null;           // 计算用股本口径 P/E2；不与总股本混用
+    dyCalc: number | null;           // 计算用股本口径 D/P2（%）
+    y10: number | null;              // 同日中债国债 10Y（%）
+    y10Date: string | null;
+    ey: number | null;               // 1 / PE (%)
+    dySpread: number | null;         // 股息率 - 10Y（百分点）
+    eySpread: number | null;         // 盈利收益率 - 10Y（百分点）
+    series: { date: string; pe: number | null; dy: number | null; y10: number | null }[];
+    status: "observed" | "partial" | "missing";
+    market: "CN"; market_label: string; index_code: string; index_name: string;
+    unit_pe: string; unit_yield: string;
+    source: string; source_label: string; source_url: string | null;
+    source_window: [string, string] | null;
+    fetched_at: string | null; as_of: string | null; revision: number | null;
+    missing: string[]; missing_days: number;
+    coverage: { archived: number; expected: number };
+    // 与 margin_history 相同的 per-metric 保留结构;treasury_10y_percent
+    // retained 时 y10 仍是同日上次成功值,PE 等独立指标照常更新。
+    metric_states?: Record<string, string>;
+    metrics?: Record<string, {
+      value: number | null; state: string; revision: number;
+      observed_at?: string | null; source?: string; source_url?: string | null;
+      source_refs?: unknown[];
+      last_attempt?: { at?: string | null; day?: string | null; state?: string | null; error?: string | null };
+      retained_since?: string | null; previous_value?: number | null; previous_observed_at?: string | null;
+      companions?: Record<string, string | null>;
+    }>;
+    retained_metrics?: string[];
+    errors?: Record<string, string>;
+    value_revision?: number | null;
+    last_attempt_at?: string | null;
+    note: string;                    // 文件窗口/缺日/未披露/retained 说明
   };
   history_flows: LegacyHistoryFlows;
   shortline_history: {
@@ -315,11 +389,13 @@ export interface DailyReviewLegacyResponse {
     broken: number | null; broken_rate: number | null;
     highest_board: number | null;
     boards: { board: number; count: number }[];
+    boards_complete?: boolean; // 连板分布与同日涨停计数一致才可推导多板数
     promotion_base: number | null; promotion_promoted: number | null; promotion_rate: number | null;
     money_effect_sample: number | null; money_effect_avg_ret: number | null; money_effect_median_ret: number | null; deep_loss5: number | null;
     dragon_rows: number | null; dragon_stocks: number | null;
     dragon_detail_pointer: string | null;  // 同日原始行指针，不复制明细
     dragon_detail_available: boolean;
+    sources?: Record<string, unknown>[]; // 同日压缩事实来源、快照与原件指针
     fetched_at: string | null;
     note: string;
   };
@@ -357,9 +433,9 @@ export interface DailyReviewLegacyResponse {
 
 历史短线事实（2026-12-10 起）：`shortline_history` 从 `vra_review_close(kind='shortline_facts')` 读取按日压缩事实，只含涨跌停/炸板/最高板/连板分布/1进2/赚钱效应（平均与中位分列）/龙虎榜条数，保留原始快照引用，不保存全量池；无该行时 `available=false`，不得把 0 当事实。分所请求一律 `available=false`，全国池不混入分所。`history_flows.buckets` 的 21 档来自同日东财 CHANGE_RATE；全 A 时 21 档保持真实收益档，涨停/跌停作为独立池另列（不扣减、不宣称互斥）；分所只展示本所 21 档，独立池留空。`review_facts` 在收盘保存入口自动调用，同日合并保留旧字段，错日/缺源不覆盖。
 
-历史缺口恢复规则（2026-12-10 起）：官方市场宽度停在 2026-12-07，PIT 结构库与 PIT 指数日线停在 2026-09-24；对**已过去的交易日**，只有精确到 `trade_date × scope_id` 的 `sina_flow_quality` 审计行、且该 scope 的归档非空涨跌幅数量与 `traded_count` 在 0.5% 首日上市容差内一致时，才用逐股归档补该 scope 的涨跌家数/中位数。一个日期的一所审计不能放行另一所或整窗；行业等权必须同一天沪深两所都通过，5 日窗口逐日检查，不足即空。最新交易日不把当日归档当作东财当日分所家数，保留缺口。`trend_indices` 只读 SQLite 指数日线归档（5 个指数）；`history_flows` 只对历史交易日返回。未来日期、早于归档起点的日期返回 400。
+历史缺口恢复规则以实际归档为准。对**已过去的交易日**，只有精确到 `trade_date × scope_id` 的 `sina_flow_quality` 审计行、且该 scope 的归档非空涨跌幅数量与 `traded_count` 在 0.5% 首日上市容差内一致时，才用逐股归档补该 scope 的涨跌家数/中位数。一个日期的一所审计不能放行另一所或整窗；行业等权必须同一天沪深两所都通过，5 日窗口逐日检查，不足即空。单日结构已有行业榜但前序缺日时，可用连续五个交易日的双所已核逐股归档独立计算五日复合收益，保留单日榜和成交份额。上海今天的实时读数不把当日归档当作东财当日分所家数，保留缺口。`trend_indices` 只读 SQLite 指数日线归档（5 个指数）；`history_flows` 只对历史交易日返回。未来日期、早于归档起点的日期返回 400。
 
-每日复盘另用 `POST /view/review_dashboard` 加载页面数据包，请求体含 `action: "load"`、可选的 `mode: "live"` 和 `refresh: true`。交易日北京时间 15:35 之后可复用同日收盘快照，此时响应额外返回 `close_saved_at`。盘中沿用当期取数，显式刷新重新请求。15:40 的收盘摘要复用同一份取数结果，在本机只保留最近一个收盘数据包。历史交易日的查询由 `daily_review_legacy` 处理。
+每日复盘另用 `POST /view/review_dashboard` 加载页面数据包，请求体含 `action: "load"`、可选的 `mode: "live"` 和 `refresh: true`。交易日北京时间 15:35 之后可复用同日收盘快照，此时响应额外返回 `close_saved_at`。当日收盘包龙虎榜未完成时允许回读截止时间内同日较晚且已验证的完整披露，保留原包及其保存时间。盘中沿用当期取数，显式刷新重新请求。15:40 的收盘摘要复用同一份取数结果，在本机只保留最近一个收盘数据包。历史交易日的查询由 `daily_review_legacy` 处理。收盘事实逐块校验同日、完整状态；缺龙虎榜不阻断涨停池，缺涨停池不阻断已披露龙虎榜。常规收盘/披露同步重放本机已收盘快照，并在最近 30 自然日窗口每轮优先尝试库尾及轮转一个待补日，以已注册的同日端点补缺，失败记录在同步任务摘要，后续继续轮转。
 
 资金页可通过 `GET /view/review_dashboard?date=YYYY-MM-DD` 读取当天收盘包里的行业资金块。所有证据日期必须与请求一致，否则返回 `null`。行业净额按提供方口径单独展示，四档净额和历史行业序列仍从 SQLite 读取。
 

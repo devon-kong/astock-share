@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -42,20 +43,18 @@ function pageDatesOk(page: PageResult, day: string): boolean {
   return !ztDate || ztDate === day;
 }
 
-function compactCloseInput(page: PageResult, day: string, now: Date): { version: 1; day: string; saved_at: string; page: unknown } | null {
+function compactCloseInput(page: PageResult, day: string, now: Date) {
   const blocks = new Map((page.blocks ?? []).map(b => [b.id, b as unknown as Record<string, unknown>]));
-  const sentiment = blocks.get("sentiment"), zt = blocks.get("zt_pool"), yzt = blocks.get("yzt"), dragon = blocks.get("dragon");
-  if (!sentiment || !zt || !["ok", "partial"].includes(String(sentiment.status))) return null;
-  const ztExtra = (zt.envelope as Record<string, unknown> | undefined)?.extra;
-  const ztDate = ztExtra && typeof ztExtra === "object" ? String((ztExtra as Record<string, unknown>).date ?? "") : "";
-  // Never fabricate the pool date from the save day. A mismatched zt date is a
-  // mixed package and must be retried/fixed, not silently relabelled.
-  if (!ztDate || ztDate !== day) return null;
   const compact = (id: string, fields: string[]) => {
-    const b = blocks.get(id); if (!b) return null;
+    const b = blocks.get(id); if (!b || !["ok","partial"].includes(String(b.status))) return null;
     const env = (b.envelope ?? {}) as Record<string, unknown>;
+    const evidence = evidenceFields(b, new Set(fields));
+    if (!evidence.length || evidence.some(e => e.period !== day)) return null;
+    const extra = env.extra as Record<string, unknown> | undefined;
+    if (b.status === "partial" && (!(id === "zt_pool" || id === "yzt") || typeof extra?.rows_total !== "number" || extra.rows_total <= 0)) return null;
+    if ((extra?.date && extra.date !== day) || (id === "zt_pool" && extra?.date !== day)) return null;
     return { id, title: b.title, status: b.status, envelope: {
-      ...env, evidence: evidenceFields(b, new Set(fields)), extra: env.extra,
+      ...env, evidence, extra: env.extra,
     }};
   };
   const compactBlocks = [
@@ -63,8 +62,9 @@ function compactCloseInput(page: PageResult, day: string, now: Date): { version:
     compact("zt_pool", ["limit_up_pool_count","pool_limit_days"]),
     compact("yzt", ["yesterday_limit_up_pool_count","pool_change_pct"]),
     compact("dragon", ["dragon_tiger_market_count","dragon_tiger_market_stocks"]),
-  ].filter(Boolean);
-  return { version: 1, day, saved_at: now.toISOString(), page: { query: "review", context: page.context, blocks: compactBlocks } };
+  ].filter(b => b !== null);
+  if (!compactBlocks.length) return null;
+  return { version: 1 as const, day, saved_at: now.toISOString(), page: { query: "review", context: page.context, blocks: compactBlocks } };
 }
 
 function writeFactsStatus(ctx: ServiceContext, value: Record<string, unknown>): void {
@@ -133,7 +133,6 @@ export function retryPendingCloseFacts(ctx: ServiceContext): void {
   try {
     const p = legacyPathsFor(ctx);
     if (!fs.existsSync(p.sqlite)) return;
-    fs.mkdirSync(factsDir(ctx), { recursive: true });
     for (const other of pendingDays(ctx)) {
       if (!factsInflight.has(jobKey(ctx, other))) void runFactsJob(ctx, other);
     }
@@ -154,8 +153,18 @@ function queueCloseFacts(ctx: ServiceContext, page: PageResult, day: string, now
     const input = compactCloseInput(page, day, now);
     if (!input) return;
     const pending = latestInput(ctx, day);
-    // Always persist the latest package. If a job is in flight, it gets its own
-    // immutable copy and this newer input is queued for the next run.
+    // Preserve independent same-day blocks even if the previous job failed.
+    // An in-flight job reads its immutable copy while the latest input is merged.
+    try {
+      const old = JSON.parse(fs.readFileSync(pending,"utf8")) as NonNullable<ReturnType<typeof compactCloseInput>>;
+      if (old.version === 1 && old.day === day) {
+        const blocks = new Map(old.page.blocks.map(b=>[b.id,b]));
+        for (const b of input.page.blocks) {
+          if (blocks.get(b.id)?.status !== "ok" || b.status === "ok") blocks.set(b.id,b);
+        }
+        input.page.blocks = [...blocks.values()];
+      }
+    } catch { /* no readable same-day input */ }
     atomicWrite(pending, JSON.stringify(input));
     const key = jobKey(ctx, day);
     if (factsInflight.has(key)) factsDirty.add(key);
@@ -179,12 +188,13 @@ export function saveReviewClose(ctx: ServiceContext, page: PageResult, now = new
   // Retry yesterday's pending/jobs even when today's page is rejected as a
   // mixed-date package; a bad new page must not strand an older day.
   retryPendingCloseFacts(ctx);
-  if (!usable(page, day) || !pageDatesOk(page, day)) return;
+  if (!usable(page, day)) return;
+  queueCloseFacts(ctx, page, day, now);
+  if (!pageDatesOk(page, day)) return;
   const previous = readReviewClose(ctx, now);
   const available = (p: PageResult) => p.blocks.filter(b => b.status === "ok" || b.status === "partial").length;
   if (previous && available(page) < available(previous.page)) return;
   atomicWrite(file(ctx), JSON.stringify({ version: 1, day, saved_at: now.toISOString(), page } satisfies Snapshot));
-  queueCloseFacts(ctx, page, day, now);
 }
 
 export function readCloseIndustry(ctx: ServiceContext, day: string | undefined, now = new Date()) {
@@ -197,10 +207,55 @@ export function readCloseIndustry(ctx: ServiceContext, day: string | undefined, 
   return block;
 }
 
+// Only the current view may use later evidence. The immutable close packet retains its original cutoff.
+export function withLateDragon(ctx: ServiceContext, saved: Snapshot, now = new Date()): PageResult {
+  const { day, page } = saved;
+  const block = page.blocks.find(b => b.id === "dragon");
+  if (!block || block.status === "ok" || !/^\d{4}-\d{2}-\d{2}$/.test(day)
+      || localClock(now, "Asia/Shanghai").day !== day) return page;
+  try {
+    const p = legacyPaths(ctx.repoRoot,ctx);
+    const dir = path.join(p.root,"data","raw","shortline-sync",day);
+    const read = (name: string) => {
+      const filename = fs.realpathSync(path.join(dir,name));
+      if (!filename.startsWith(fs.realpathSync(path.join(p.root,"data")) + path.sep)
+          || fs.statSync(filename).size > 8_000_000) throw Error("原件不可读");
+      return JSON.parse(fs.readFileSync(filename,"utf8"));
+    };
+    const env = read("fetch/em_daily_dragon_tiger.json");
+    const fetched = Date.parse(env.fetched_at);
+    if (!(fetched > Date.parse(saved.saved_at) && fetched <= now.getTime()) || env.status !== "ok"
+        || env.script !== "em_daily_dragon_tiger" || !Array.isArray(env.evidence)
+        || env.evidence.some((e: {period: string}) => e.period !== day)) return page;
+    const db = new DatabaseSync(p.sqlite,{readOnly:true});
+    let fact;
+    try {
+      fact = JSON.parse(String(db.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day)?.payload));
+    } finally { db.close(); }
+    const ref = fact.dragon_detail_pointer;
+    if (!fact.dragon_detail_available || fact.date !== day || typeof ref !== "string"
+        || !ref.startsWith("raw/shortline-sync/"+day+"/raw/") || !/^[a-zA-Z0-9_.-]+\.json$/.test(path.basename(ref))) return page;
+    const local = "raw/"+path.basename(ref);
+    if (!env.evidence.some((e: {raw_ref: string}) => e.raw_ref === local)) return page;
+    const raw = read(local);
+    const rows = raw.result?.data;
+    if (!raw.success || raw.result?.pages !== 1 || !Array.isArray(rows) || !rows.length
+        || rows.length !== raw.result.count || rows.length !== fact.dragon_rows
+        || rows.some((r: {TRADE_DATE: string}) => r.TRADE_DATE.slice(0,10) !== day)
+        || new Set(rows.map((r: {TRADE_ID: string}) => r.TRADE_ID)).size !== rows.length
+        || new Set(rows.map((r: {SECURITY_CODE: string}) => r.SECURITY_CODE)).size !== fact.dragon_stocks) return page;
+    const field = (key: string) => env.evidence.find((e: {field: string}) => e.field === key)?.value;
+    if (field("dragon_tiger_market_count") !== fact.dragon_rows || field("dragon_tiger_market_stocks") !== fact.dragon_stocks) return page;
+    return {...page,blocks: page.blocks.map(b => b !== block ? b : {
+      id:b.id,title:b.title,status:"ok",cached:true,fetched_at:env.fetched_at,envelope:env,
+    })};
+  } catch { return page; }
+}
+
 export async function reviewDashboard(ctx: ServiceContext, body: Record<string, unknown>, signal: AbortSignal) {
   if (body.action !== "load") throw new ServiceError("bad_request", "请选择加载复盘");
   const stored = body.refresh === true ? null : readReviewClose(ctx);
-  if (stored) return { ...stored.page, close_saved_at: stored.saved_at };
+  if (stored) return { ...withLateDragon(ctx,stored), close_saved_at: stored.saved_at };
   const page = await pageQuery(ctx, { query: "review", refresh: body.refresh === true,
     mode: body.mode === "live" ? "live" : undefined, signal });
   signal.throwIfAborted();

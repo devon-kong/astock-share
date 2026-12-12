@@ -63,6 +63,13 @@ def test_business_error_is_a_failure_not_an_empty_pool(monkeypatch):
         em._em_zt_api("getTopicZBPool", "fbt:asc", "20261009")
     resp.update(rc=0, data={"qdate": 20261009, "pool": []})
     assert em._em_zt_api("getTopicDTPool", "fund:asc", "20261009") == []
+    for incomplete in (None, {}, {"qdate": 20261009}, {"qdate": 20261009, "pool": [], "tc": 1}):
+        resp["data"] = incomplete
+        with pytest.raises(RuntimeError):
+            em._em_zt_api("getTopicDTPool", "fund:asc", "20261009")
+    resp["data"] = {"qdate": 20261009, "tc": 0, "pool": None}
+    assert em._em_zt_api("getTopicDTPool", "fund:asc", "20261009") == []
+
 
 
 def test_legacy_pool_endpoints_never_write_zero_limit_ups():
@@ -75,3 +82,12 @@ def test_legacy_pool_endpoints_never_write_zero_limit_ups():
     r = MP.em_limit_up_sentiment({"date": "20260801", "zt_count": 0, "zb_count": 3, "dt_count": 0},
                                  _ctx(symbol="MARKET", market="CN", source="eastmoney", ep={"id": "em_limit_up_sentiment"}))
     assert r["status"] == "failed" and not r["evidence"]
+
+
+def test_matching_pool_total_with_repeated_symbol_is_not_complete(monkeypatch):
+    data = {"qdate": 20261211, "tc": 2, "pool": [{"c": "000001"}, {"c": "000001"}]}
+    monkeypatch.setattr(em, "em_json", lambda *args, **kwargs: {"rc": 0, "data": data})
+    with pytest.raises(RuntimeError, match="证券代码重复"):
+        em._em_zt_api("getTopicZTPool", "fbt:asc", "20261210")
+    data["pool"][1]["c"] = "000002"
+    assert len(em._em_zt_api("getTopicZTPool", "fbt:asc", "20261210")) == 2
