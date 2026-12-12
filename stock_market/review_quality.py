@@ -1154,6 +1154,32 @@ class ReviewAudit:
             raise ValueError("历史名册的停牌或 IPO 集合不符")
         return expected, halts | ipo
 
+    def _is_compact_flow_day(self, day: str, scope: str, audit_rows: dict[str, sqlite3.Row]) -> bool:
+        """True when cold per-stock rows were pruned after all compact summaries/caches completed."""
+        if scope not in audit_rows:
+            return False
+        if not {"market_money_flow_daily", "sector_daily_stats", "vra_review_close"} <= self.tables:
+            return False
+        has_mkt = self.db.execute(
+            "SELECT 1 FROM market_money_flow_daily WHERE trade_date=? AND scope_id IN (?,'ALL_A') LIMIT 1",
+            (day, scope),
+        ).fetchone() is not None
+        if not has_mkt:
+            return False
+        has_sec = self.db.execute(
+            "SELECT 1 FROM sector_daily_stats WHERE trade_date=? AND market_scope IN (?,'ALL_A') LIMIT 1",
+            (day, scope),
+        ).fetchone() is not None
+        if not has_sec:
+            return False
+        kinds = {
+            r[0] for r in self.db.execute(
+                "SELECT kind FROM vra_review_close WHERE trade_date=? AND kind IN ('flow_day','history_flow_day')",
+                (day,),
+            ).fetchall()
+        }
+        return kinds == {"flow_day", "history_flow_day"}
+
     def stock_flow(self, day: str) -> Iterator[QualityRow]:
         stores, expected, excluded, error = self.stock_session(day)
         audit_rows = {r["scope_id"]: r for r in self.table_rows("sina_flow_quality", day)}
@@ -1163,44 +1189,52 @@ class ReviewAudit:
                 yield self.row("stock_flow", day, scope, "membership", "not_applicable", detail="市场未开市")
                 continue
             rows = stores.get(scope, {})
-            roster = expected.get(scope, set())
-            absent = roster - rows.keys()
-            extra = rows.keys() - roster if not error else set()
-            mark = "unverified_denominator" if error else "partial_coverage" if absent or extra else "valid"
-            if scope in public and not rows:
-                info = public[scope]
-                error_detail = (f"免费来源成交候选 {info['active']}，价格吻合 {info['matched']}，"
-                                f"缺行 {info['absent']}，价格差异 {info['price_differences']}，"
-                                f"空成交 {info['empty_trades']}，名册 {info['verification']}，未发布全市场数据")
+            compact_day = (not rows) and self._is_compact_flow_day(day, scope, audit_rows)
+            if compact_day:
+                traded = audit_rows[scope]["traded_count"] if "traded_count" in audit_rows[scope].keys() else None
+                detail = "compact 精简模式：逐股冷明细已按策略裁剪，汇总/行业日统计/质量审计与收盘事实齐全"
+                yield self.row("stock_flow", day, scope, "membership", "valid", detail=detail, value=traded)
+                for metric in STOCK_FIELDS:
+                    yield self.row("stock_flow", day, scope, metric, "valid", detail=detail, value=traded)
             else:
-                error_detail = error
-            yield self.row("stock_flow", day, scope, "membership", mark,
-                           detail=error_detail or f"名册 {len(roster)}，缺 {len(absent)}，多 {len(extra)}", value=len(rows))
-            for symbols, status in ((absent, "missing_row"), (extra, "unexpected_entity")):
-                for symbol in sorted(symbols):
-                    yield self.row("stock_flow", day, scope, "membership", status, entity=symbol)
-            for metric in STOCK_FIELDS:
-                # Suspended securities have valid zero amount facts, but no return;
-                # first listings are also excluded from comparable returns.
-                members = roster - excluded if metric == "return_pct" else roster
-                sample = (rows[s] for s in members & rows.keys()) if not error else rows.values()
-                present = zero = invalid = 0
-                for r in sample:
-                    val = r[metric] if metric in r.keys() else None
-                    if missing(val):
-                        continue
-                    if metric == "industry" and isinstance(val, str) or metric != "industry" and number(val):
-                        present += 1
-                        zero += int(type(val) in (int, float) and val == 0)
-                    else:
-                        invalid += 1
-                status = ("missing_row" if not rows else "invalid_value" if invalid else "missing_value" if not present
-                          else "unverified_denominator" if error else "partial_coverage" if present < len(members)
-                          else "valid")
-                if not error and not members:
-                    status = "not_applicable"
-                detail = f"有值 {present}，实值为零 {zero}，已入库 {len(rows)}，名册分母 {len(members) if not error else '待核'}"
-                yield self.row("stock_flow", day, scope, metric, status, detail=detail, value=present)
+                roster = expected.get(scope, set())
+                absent = roster - rows.keys()
+                extra = rows.keys() - roster if not error else set()
+                mark = "unverified_denominator" if error else "partial_coverage" if absent or extra else "valid"
+                if scope in public and not rows:
+                    info = public[scope]
+                    error_detail = (f"免费来源成交候选 {info['active']}，价格吻合 {info['matched']}，"
+                                    f"缺行 {info['absent']}，价格差异 {info['price_differences']}，"
+                                    f"空成交 {info['empty_trades']}，名册 {info['verification']}，未发布全市场数据")
+                else:
+                    error_detail = error
+                yield self.row("stock_flow", day, scope, "membership", mark,
+                               detail=error_detail or f"名册 {len(roster)}，缺 {len(absent)}，多 {len(extra)}", value=len(rows))
+                for symbols, status in ((absent, "missing_row"), (extra, "unexpected_entity")):
+                    for symbol in sorted(symbols):
+                        yield self.row("stock_flow", day, scope, "membership", status, entity=symbol)
+                for metric in STOCK_FIELDS:
+                    # Suspended securities have valid zero amount facts, but no return;
+                    # first listings are also excluded from comparable returns.
+                    members = roster - excluded if metric == "return_pct" else roster
+                    sample = (rows[s] for s in members & rows.keys()) if not error else rows.values()
+                    present = zero = invalid = 0
+                    for r in sample:
+                        val = r[metric] if metric in r.keys() else None
+                        if missing(val):
+                            continue
+                        if metric == "industry" and isinstance(val, str) or metric != "industry" and number(val):
+                            present += 1
+                            zero += int(type(val) in (int, float) and val == 0)
+                        else:
+                            invalid += 1
+                    status = ("missing_row" if not rows else "invalid_value" if invalid else "missing_value" if not present
+                              else "unverified_denominator" if error else "partial_coverage" if present < len(members)
+                              else "valid")
+                    if not error and not members:
+                        status = "not_applicable"
+                    detail = f"有值 {present}，实值为零 {zero}，已入库 {len(rows)}，名册分母 {len(members) if not error else '待核'}"
+                    yield self.row("stock_flow", day, scope, metric, status, detail=detail, value=present)
             quality = audit_rows.get(scope)
             for metric in FLOW_QUALITY:
                 if quality is not None and (

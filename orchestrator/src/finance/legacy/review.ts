@@ -317,7 +317,7 @@ function cachedHistoryFlows(d: LegacyData, day: string, market: keyof typeof SCO
     const netInflow = Array.isArray(m.net_inflow) ? m.net_inflow.map(parseFlow) : [];
     const netOutflow = Array.isArray(m.net_outflow) ? m.net_outflow.map(parseFlow) : [];
     const rawTop = Array.isArray(m.turnover_top) ? m.turnover_top.map(parseTop) : [];
-    const names = stockNames(d.paths.root, day);
+    const names = stockNames(d.paths.root, day, d);
     for (const t of rawTop) t.name = names.get(t.symbol) ?? null;
     const q = obj(m.quality);
     const traded = num(q.traded_count), diff = num(q.price_differences), sides = num(q.same_day_sides);
@@ -727,8 +727,12 @@ export function marginHistory(d: LegacyData, day: string | null, days: string[] 
  * 日期必须精确相等;缺日/未披露返回 null,不用邻近日期或实时值补。
  */
 export function valuationHistory(d: LegacyData, day: string | null, days: string[] = [], at = days.length - 1) {
-  const empty = { date: null, pe: null, dy: null, peCalc: null, dyCalc: null, y10: null, y10Date: null,
-    ey: null, dySpread: null, eySpread: null, series: [] as { date: string; pe: number | null; dy: number | null; y10: number | null }[],
+  const empty = { date: null, pe: null, dy: null, peCalc: null, dyCalc: null,
+    pe_fallback: null as number | null, dy_fallback: null as number | null,
+    valuation_caliber: null as "csindex_xls" | "csindex_perf_fallback" | null,
+    y10: null, y10Date: null,
+    ey: null, dySpread: null, eySpread: null,
+    series: [] as { date: string; pe: number | null; dy: number | null; y10: number | null; pe_fallback: number | null; dy_fallback: number | null; valuation_caliber: "csindex_xls" | "csindex_perf_fallback" | null }[],
     status: "missing" as const, market: "CN", market_label: "沪深300（跨沪深两市）", index_code: "000300", index_name: "沪深300",
     unit_pe: "倍", unit_yield: "%", source: "csindex+chinabond", source_label: "中证指数官网（总股本口径）+ 中债国债收益率曲线",
     source_url: null as string | null, source_window: null as [string, string] | null, fetched_at: null as string | null,
@@ -743,11 +747,26 @@ export function valuationHistory(d: LegacyData, day: string | null, days: string
   const facts = factPayload(d, windowDays, "index_valuation");
   const byDate = new Map(facts.map(f => [f.date, f.payload]));
   const current = byDate.get(day);
+  const caliberOf = (p: Record<string, unknown> | undefined): "csindex_xls" | "csindex_perf_fallback" | null => {
+    if (num(p?.pe_total) !== null || num(p?.dividend_yield_total_percent) !== null) return "csindex_xls";
+    if (num(p?.pe_perf_ttm) !== null || num(p?.dividend_yield_tri_1y_percent) !== null) return "csindex_perf_fallback";
+    return null;
+  };
   const series = windowDays.map(dt => {
     const p = byDate.get(dt);
-    return { date: dt, pe: num(p?.pe_total), dy: num(p?.dividend_yield_total_percent), y10: num(p?.treasury_10y_percent) };
+    return {
+      date: dt,
+      pe: num(p?.pe_total),
+      dy: num(p?.dividend_yield_total_percent),
+      y10: num(p?.treasury_10y_percent),
+      pe_fallback: num(p?.pe_perf_ttm),
+      dy_fallback: num(p?.dividend_yield_tri_1y_percent),
+      valuation_caliber: caliberOf(p),
+    };
   });
   const pe = num(current?.pe_total), dy = num(current?.dividend_yield_total_percent);
+  const pe_fallback = num(current?.pe_perf_ttm), dy_fallback = num(current?.dividend_yield_tri_1y_percent);
+  const valuation_caliber = caliberOf(current);
   const y10 = num(current?.treasury_10y_percent);
   const ey = pe !== null && pe > 0 ? round2(100 / pe) : null;
   const dySpread = dy !== null && y10 !== null ? round2(dy - y10) : null;
@@ -762,7 +781,9 @@ export function valuationHistory(d: LegacyData, day: string | null, days: string
   const status = text(current?.status) ?? (current ? (pe !== null || dy !== null ? "observed" : "partial") : "missing");
   let note: string;
   if (current) {
-    note = "市盈率、股息率为中证官网 000300 指标文件（总股本口径），10 年国债为中债国债收益率曲线；同日精确匹配，只展示两组收益率的差，不是估值判断。";
+    note = valuation_caliber === "csindex_perf_fallback"
+      ? "当日中证官网 XLS 估值未覆盖，改用中证历史接口（PE-TTM / 1 年全收益推导股息率）独立展示，不替代官网 XLS 总股本口径；10 年国债为中债国债收益率曲线。"
+      : "市盈率、股息率为中证官网 000300 指标文件（总股本口径），10 年国债为中债国债收益率曲线；同日精确匹配，只展示两组收益率的差，不是估值判断。";
     note += retainedNote(current, VALUATION_METRIC_LABELS);
     const observedErrors = Object.entries(metricErrors).filter(([k]) => metricStates[k] === "observed");
     if (observedErrors.length) note += ` 源内校验：${observedErrors.map(([k, v]) => `${VALUATION_METRIC_LABELS[k] ?? k} ${v}`).join("；")}。`;
@@ -775,6 +796,7 @@ export function valuationHistory(d: LegacyData, day: string | null, days: string
     note = "该交易日没有沪深300估值归档（中证官网文件缺日或未披露）；不显示 0，也不用邻近日期补。";
   }
   return { ...empty, date: day, pe, dy, peCalc: num(current?.pe_calculation), dyCalc: num(current?.dividend_yield_calculation_percent),
+    pe_fallback, dy_fallback, valuation_caliber,
     y10, y10Date: text(current?.treasury_10y_date), ey, dySpread, eySpread, series, status,
     source_url: text(current?.source_url), source_window: win, fetched_at: text(current?.fetched_at),
     as_of: text(current?.date) ?? day, revision: num(current?.revision), missing,
@@ -788,9 +810,16 @@ export function valuationHistory(d: LegacyData, day: string | null, days: string
 /** Separate samples retain their own scope. They never supply the official shortline fields. */
 export function publicHistory(d: LegacyData, day: string) {
   const tables = new Set(d.all("SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('free_pool_summary','free_flow_coverage')").map(r=>String(r.name)));
-  const pools = tables.has("free_pool_summary") ? d.all(
-    "SELECT provider,limit_up,limit_down,broken,highest_board,first_base,first_promoted,listed_match FROM free_pool_summary WHERE trade_date=? ORDER BY provider",
-    [day], "历史公开短线样本") : [];
+  let pools: Record<string, unknown>[] = [];
+  if (tables.has("free_pool_summary")) {
+    const cols = new Set(d.all("PRAGMA table_info(free_pool_summary)").map(r => String(r.name)));
+    const extraCols = ["multi_board_count", "yesterday_size", "returned_size", "mean_return_pct", "median_return_pct", "deep_loss5"]
+      .map(c => cols.has(c) ? c : `NULL AS ${c}`);
+    pools = d.all(
+      `SELECT provider,limit_up,limit_down,broken,highest_board,first_base,first_promoted,listed_match,${extraCols.join(",")} FROM free_pool_summary WHERE trade_date=? ORDER BY provider`,
+      [day], "历史公开短线样本",
+    );
+  }
   const coverage = tables.has("free_flow_coverage") ? d.all(
     "SELECT sum(active) AS active,sum(matched) AS matched,sum(absent) AS absent,sum(price_differences) AS differences,sum(empty_trades) AS empty_trades FROM free_flow_coverage WHERE trade_date=? HAVING count(*)>0",
     [day], "历史资金样本覆盖")[0] : undefined;

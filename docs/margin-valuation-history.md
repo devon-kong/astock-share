@@ -115,6 +115,13 @@ $PY -m stock_market.margin_flow_history --db .local/.../market.sqlite \
 - 用逐股数据复算仍缺每日有效成分、总股本、计算用股本和当日可见的利润、股利等完整时点输入。
   [沪深300编制方案](https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/indices/detail/files/zh_CN/000300_Index_Methodology_cn.pdf#page=4)
   明确调整股本随样本及股本结构变化。剩余日期保留待补项。后续有新原件时按同口径验证后重放。
+- **独立口径历史回补（选项 B）**：在中证官网 XLS 未覆盖的历史日期，`stock_market.margin_valuation perf-backfill`
+  直连零鉴权 `perf/index-perf` 采集 `000300`（价格指数与官方 `peg` 滚动市盈率）及 `H00300`（全收益指数），
+  按滚动 1 年公式 `((H00300_t / H00300_{t-1y}) / (000300_t / 000300_{t-1y}) - 1) * 100` 计算 1 年全收益推导股息率，
+  写入 `vra_review_close(kind='index_valuation')` 的独立字段 `pe_perf_ttm` 与 `dividend_yield_tri_1y_percent`，
+  并记录来源 URL 与 SHA-256。**绝不覆盖或修改**官网 XLS 的 `pe_total` / `pe_calculation` / `dividend_yield_*` 字段；
+  已有 `pe_total` 或 `pe_perf_ttm` 的交易日严格跳过（零重复请求）。前端在 XLS 缺失时展示 `pe_fallback` / `dy_fallback`
+  并显式标注 `中证历史(PE-TTM/全收益股息) · 中债`。
 
 短线按日回补的跳过判断不能只看核数(涨停/连板等):同一天后来补齐的
 `dragon_rows`、`dragon_stocks`、`dragon_detail_available`、

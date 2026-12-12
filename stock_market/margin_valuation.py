@@ -28,12 +28,15 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
 import math
 import os
 import sqlite3
 import sys
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -57,15 +60,20 @@ MARGIN_COLUMNS = dict(zip(
 BOND_SEGMENT_DAYS = 92
 MARGIN_SOURCE = "eastmoney"
 VALUATION_SOURCE = "csindex"
+CSINDEX_PERF_SOURCE = "csindex_perf"
 BOND_SOURCE = "chinabond"
 MARGIN_ENDPOINT = "datacenter RPTA_RZRQ_LSHJ"
 VALUATION_ENDPOINT = "csindex 000300indicator.xls"
+CSINDEX_PERF_ENDPOINT = "csindex perf/index-perf"
 BOND_ENDPOINT = "chinabond treasury 10y"
 MARGIN_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get?reportName=RPTA_RZRQ_LSHJ"
 VALUATION_URL = (
     "https://oss-ch.csindex.com.cn/static/html/csindex/public/uploads/file/"
     f"autofile/indicator/{INDEX_CODE}indicator.xls"
 )
+CSINDEX_PERF_URL = "https://www.csindex.com.cn/csindex-home/perf/index-perf"
+INDEX_TRI_CODE = "H00300"
+PERF_VALUATION_KEYS = ("pe_perf_ttm", "dividend_yield_tri_1y_percent")
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
@@ -306,6 +314,333 @@ def fetch_treasury_10y(start: str, end: str, *, raw_dir: Path | None = None) -> 
         source_url=source_url,
         fetched_at=_normalize_stamp(fetched_at),
     )
+
+
+def _csindex_perf_day(value: Any) -> str | None:
+    if value is None:
+        return None
+    s = str(value).strip()
+    if len(s) == 8 and s.isdigit():
+        s = f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    return _as_day(s)
+
+
+def _one_year_prior(day_str: str) -> str:
+    d = date.fromisoformat(day_str)
+    try:
+        return d.replace(year=d.year - 1).isoformat()
+    except ValueError:
+        return d.replace(year=d.year - 1, month=2, day=28).isoformat()
+
+
+def _default_perf_http_get(url: str) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; VibeAStock/2.0)",
+            "Referer": "https://www.csindex.com.cn/",
+            "Accept": "application/json, text/plain, */*",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return resp.read()
+
+
+def fetch_csindex_perf_history(
+    start: str,
+    end: str,
+    *,
+    raw_dir: Path | None = None,
+    http_get=None,
+) -> FetchResult:
+    """Fetch CSI 300 (000300) and CSI 300 TRI (H00300) from CSIndex zero-auth perf/index-perf.
+
+    Fetches 1 extra calendar year before `start` so trailing 1Y TRI/PI implied dividend yield:
+        ((H00300_t / H00300_{t-1y}) / (000300_t / 000300_{t-1y}) - 1) * 100
+    can be computed deterministically for every trading day in [start, end].
+    """
+    start_day = _as_day(start)
+    end_day = _as_day(end)
+    if not start_day or not end_day or start_day > end_day:
+        raise FactError(f"无效的中证历史区间: {start} ~ {end}")
+    getter = http_get or _default_perf_http_get
+    fetch_start = (date.fromisoformat(_one_year_prior(start_day)) - timedelta(days=20)).isoformat()
+    series: dict[str, dict[str, dict[str, float | None]]] = {INDEX_CODE: {}, INDEX_TRI_CODE: {}}
+    raw_refs: list[dict[str, Any]] = []
+    row_refs: dict[str, list[dict[str, Any]]] = {}
+    fetched_at = _sh_now()
+
+    for code in (INDEX_CODE, INDEX_TRI_CODE):
+        # Chunk by <= 730 days to avoid upstream truncation on long spans
+        for seg_start, seg_end in _intervals(fetch_start, end_day, length=730):
+            qs = urllib.parse.urlencode({
+                "indexCode": code,
+                "startDate": seg_start.replace("-", ""),
+                "endDate": seg_end.replace("-", ""),
+            })
+            url = f"{CSINDEX_PERF_URL}?{qs}"
+            body = getter(url)
+            digest = hashlib.sha256(body).hexdigest()
+            ref: dict[str, Any] = {
+                "source": CSINDEX_PERF_SOURCE,
+                "endpoint": CSINDEX_PERF_ENDPOINT,
+                "url": url,
+                "sha256": digest,
+                "bytes": len(body),
+                "fetched_at": fetched_at,
+            }
+            if raw_dir is not None:
+                raw_sub = raw_dir / "raw"
+                raw_sub.mkdir(parents=True, exist_ok=True)
+                fname = f"csindex-perf-{code}-{seg_start}-{seg_end}-{digest[:12]}.json"
+                atomic_bytes(raw_sub / fname, body, durable=True)
+                ref["raw_ref"] = f"raw/{fname}"
+            raw_refs.append(ref)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as exc:
+                raise FactError(f"中证 perf/index-perf JSON 解析失败 ({code}): {exc}") from exc
+            if not isinstance(payload, dict) or str(payload.get("code")) != "200":
+                raise FactError(f"中证 perf/index-perf 返回错误 ({code}): code={payload.get('code') if isinstance(payload, dict) else type(payload)}")
+            items = payload.get("data")
+            if not isinstance(items, list):
+                continue
+            for rec in items:
+                if not isinstance(rec, dict):
+                    continue
+                day = _csindex_perf_day(rec.get("tradeDate"))
+                if not day:
+                    continue
+                series[code][day] = {
+                    "close": _as_float(rec.get("close")),
+                    "peg": _as_float(rec.get("peg")),
+                }
+                if start_day <= day <= end_day:
+                    row_refs.setdefault(day, []).append(ref)
+
+    common_days = sorted(
+        d for d in series[INDEX_CODE]
+        if d in series[INDEX_TRI_CODE]
+        and (series[INDEX_CODE][d].get("close") or 0) > 0
+        and (series[INDEX_TRI_CODE][d].get("close") or 0) > 0
+    )
+    rows: list[dict[str, Any]] = []
+    for day in sorted(d for d in series[INDEX_CODE] if start_day <= d <= end_day):
+        pi_rec = series[INDEX_CODE][day]
+        pe_perf = pi_rec.get("peg")
+        pi_close = pi_rec.get("close")
+        tri_rec = series[INDEX_TRI_CODE].get(day) or {}
+        tri_close = tri_rec.get("close")
+        dy_tri: float | None = None
+        base_day: str | None = None
+        if pi_close and pi_close > 0 and tri_close and tri_close > 0 and common_days:
+            target_prior = _one_year_prior(day)
+            idx = bisect.bisect_right(common_days, target_prior) - 1
+            if idx >= 0:
+                cand = common_days[idx]
+                gap_days = (date.fromisoformat(target_prior) - date.fromisoformat(cand)).days
+                if 0 <= gap_days <= 35:
+                    base_pi = series[INDEX_CODE][cand].get("close")
+                    base_tri = series[INDEX_TRI_CODE][cand].get("close")
+                    if base_pi and base_pi > 0 and base_tri and base_tri > 0:
+                        implied = ((tri_close / base_tri) / (pi_close / base_pi) - 1.0) * 100.0
+                        if math.isfinite(implied):
+                            dy_tri = round(implied, 4)
+                            base_day = cand
+        rows.append({
+            "date": day,
+            "pe_perf_ttm": pe_perf,
+            "dividend_yield_tri_1y_percent": dy_tri,
+            "tri_base_date": base_day,
+        })
+    return FetchResult(
+        rows=rows,
+        raw_refs=raw_refs,
+        source_url=CSINDEX_PERF_URL,
+        fetched_at=fetched_at,
+        row_refs=row_refs,
+    )
+
+
+def _perf_missing_days(db: sqlite3.Connection, start: str, end: str) -> list[str]:
+    """Return SSE trading days in [start, end] that lack BOTH pe_total AND pe_perf_ttm."""
+    missing: list[str] = []
+    for day, raw in db.execute(
+        "SELECT c.day, v.payload FROM calendar_day c "
+        "LEFT JOIN vra_review_close v ON v.trade_date=c.day AND v.kind=? "
+        "WHERE c.calendar_code='SSE' AND c.session IN ('full','half') "
+        "AND c.day BETWEEN ? AND ? ORDER BY c.day",
+        (VALUATION_KIND, start, end),
+    ):
+        p = json.loads(raw) if raw else {}
+        if _as_float(p.get("pe_total")) is not None:
+            continue
+        if _as_float(p.get("pe_perf_ttm")) is not None:
+            continue
+        missing.append(str(day))
+    return missing
+
+
+def backfill_csindex_perf(
+    db_path: Path,
+    start: str,
+    end: str,
+    *,
+    raw_dir: Path | None = None,
+    evidence_mode: str = "hash_only",
+    http_get=None,
+) -> dict[str, Any]:
+    """Backfill pe_perf_ttm and dividend_yield_tri_1y_percent into vra_review_close(index_valuation).
+
+    Strictly skips dates that already have pe_total or pe_perf_ttm (0 fetches when nothing missing).
+    NEVER overwrites or modifies official XLS fields (pe_total, pe_calculation,
+    dividend_yield_total_percent, dividend_yield_calculation_percent) or treasury_10y_percent.
+    """
+    start_day = _as_day(start)
+    end_day = _as_day(end)
+    if not start_day or not end_day or start_day > end_day:
+        raise FactError(f"无效的中证历史区间: {start} ~ {end}")
+    db = _connect(db_path)
+    temp_capture = None
+    try:
+        missing = _perf_missing_days(db, start_day, end_day)
+        if not missing:
+            return {
+                "db": str(db_path),
+                "start": start_day,
+                "end": end_day,
+                "missing": 0,
+                "written": 0,
+                "skipped": True,
+                "fetches": 0,
+            }
+        capture_dir = raw_dir
+        if capture_dir is None and evidence_mode == "full_archive":
+            from tempfile import TemporaryDirectory
+            temp_capture = TemporaryDirectory(prefix="vra-csindex-perf-")
+            capture_dir = Path(temp_capture.name)
+        result = fetch_csindex_perf_history(
+            missing[0], missing[-1],
+            raw_dir=capture_dir if evidence_mode == "full_archive" else None,
+            http_get=http_get,
+        )
+        if evidence_mode == "full_archive" and capture_dir is not None:
+            archive = db_path.parent / "raw" / "margin-valuation"
+            result = archive_fetch(result, CSINDEX_PERF_SOURCE, capture_dir, archive)
+        by_day = {r["date"]: r for r in result.rows}
+        written = 0
+        identical = 0
+        missing_set = set(missing)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for day in missing:
+                rec = by_day.get(day)
+                if not rec:
+                    continue
+                pe_perf = rec.get("pe_perf_ttm")
+                dy_tri = rec.get("dividend_yield_tri_1y_percent")
+                if pe_perf is None and dy_tri is None:
+                    continue
+                existing_row = db.execute(
+                    "SELECT payload FROM vra_review_close WHERE trade_date=? AND kind=?",
+                    (day, VALUATION_KIND),
+                ).fetchone()
+                old = json.loads(existing_row[0]) if existing_row else None
+                # Double-check inside transaction: never touch a day that already has pe_total or pe_perf_ttm
+                if old and (_as_float(old.get("pe_total")) is not None or _as_float(old.get("pe_perf_ttm")) is not None):
+                    identical += 1
+                    continue
+                refs = result.refs_for(day)
+                attempt = result.fetched_at
+                if old is None:
+                    payload: dict[str, Any] = {
+                        "schema": 2,
+                        "kind": VALUATION_KIND,
+                        "date": day,
+                        "market": "CN",
+                        "market_label": "沪深300（跨沪深两市）",
+                        "unit_pe": "倍",
+                        "unit_yield": "%",
+                        "index_code": INDEX_CODE,
+                        "index_name": INDEX_NAME,
+                        "pe_total": None,
+                        "pe_calculation": None,
+                        "dividend_yield_total_percent": None,
+                        "dividend_yield_calculation_percent": None,
+                        "treasury_10y_percent": None,
+                        "treasury_10y_date": None,
+                        "pe_perf_ttm": pe_perf,
+                        "dividend_yield_tri_1y_percent": dy_tri,
+                        "metrics": {},
+                        "metric_states": {
+                            "pe_total": "missing",
+                            "pe_calculation": "missing",
+                            "dividend_yield_total_percent": "missing",
+                            "dividend_yield_calculation_percent": "missing",
+                            "treasury_10y_percent": "missing",
+                        },
+                        "retained_metrics": [],
+                        "missing": list(VALUATION_KEYS),
+                        "errors": {},
+                        "status": "partial",
+                        "source": CSINDEX_PERF_SOURCE,
+                        "source_url": CSINDEX_PERF_URL,
+                        "source_refs": [],
+                        "fetched_at": attempt,
+                        "first_fetched_at": attempt,
+                        "last_attempt_at": attempt,
+                        "revision": 1,
+                        "value_revision": 1,
+                    }
+                else:
+                    payload = dict(old)
+                    payload["metrics"] = dict(old.get("metrics") or {})
+                    payload["metric_states"] = dict(old.get("metric_states") or {})
+                    payload["pe_perf_ttm"] = pe_perf
+                    payload["dividend_yield_tri_1y_percent"] = dy_tri
+                    payload["revision"] = int(old.get("revision") or 0) + 1
+                    payload["last_attempt_at"] = attempt
+                for perf_key, val in (("pe_perf_ttm", pe_perf), ("dividend_yield_tri_1y_percent", dy_tri)):
+                    st = "observed" if val is not None else "missing"
+                    payload["metric_states"][perf_key] = st
+                    payload["metrics"][perf_key] = {
+                        "value": val,
+                        "state": st,
+                        "revision": 1 if val is not None else 0,
+                        "observed_at": attempt if val is not None else None,
+                        "source": CSINDEX_PERF_SOURCE,
+                        "source_url": CSINDEX_PERF_URL,
+                        "source_refs": refs,
+                    }
+                payload["source_refs"] = _dedupe_refs([*(payload.get("source_refs") or []), *refs])
+                body = _canonical(payload)
+                db.execute(
+                    "INSERT INTO vra_review_close VALUES (?,?,?) "
+                    "ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload",
+                    (day, VALUATION_KIND, body),
+                )
+                written += 1
+            db.execute("COMMIT")
+        except BaseException:
+            try:
+                db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        return {
+            "db": str(db_path),
+            "start": start_day,
+            "end": end_day,
+            "missing": len(missing_set),
+            "written": written,
+            "identical": identical,
+            "skipped": False,
+            "fetches": len(result.raw_refs),
+        }
+    finally:
+        db.close()
+        if temp_capture is not None:
+            temp_capture.cleanup()
 
 
 def _normalize_stamp(stamp: str) -> str:
@@ -723,6 +1058,18 @@ def write_fact(
             "data_digest": value_digest,
             "state_digest": state_digest,
         }
+        if kind == VALUATION_KIND and old:
+            for perf_key in PERF_VALUATION_KEYS:
+                if perf_key in old and perf_key not in payload:
+                    payload[perf_key] = old[perf_key]
+                old_ps = (old.get("metric_states") or {}).get(perf_key)
+                if old_ps is not None and perf_key not in payload["metric_states"]:
+                    payload["metric_states"][perf_key] = old_ps
+                old_pm = (old.get("metrics") or {}).get(perf_key)
+                if isinstance(old_pm, dict) and perf_key not in payload["metrics"]:
+                    payload["metrics"][perf_key] = old_pm
+                    all_refs.extend(old_pm.get("source_refs") or [])
+            payload["source_refs"] = _dedupe_refs(all_refs)
         if recovered:
             payload["recovered_metrics"] = sorted(set(recovered))
         if retained:
@@ -1233,6 +1580,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--raw-dir", type=Path)
     i = sub.add_parser("inspect", help="打印某日两条事实")
     i.add_argument("--day", required=True)
+    pf = sub.add_parser("perf-backfill", help="按交易日历回补中证 perf 历史 PE-TTM 与 1Y 全收益股息率")
+    pf.add_argument("--start", required=True)
+    pf.add_argument("--end", required=True)
+    pf.add_argument("--evidence-mode", choices=("hash_only", "full_archive"), default="hash_only")
+    pf.add_argument("--raw-dir", type=Path)
     a = p.parse_args(argv)
     try:
         if a.command == "backfill":
@@ -1242,6 +1594,10 @@ def main(argv: list[str] | None = None) -> int:
             if not day:
                 raise FactError("没有已收盘交易日,无法同步")
             result = sync(a.db, day, a.lookback, margin_days=a.margin_days, raw_dir=a.raw_dir)
+        elif a.command == "perf-backfill":
+            result = backfill_csindex_perf(
+                a.db, a.start, a.end, raw_dir=a.raw_dir, evidence_mode=a.evidence_mode
+            )
         else:
             result = inspect(a.db, a.day)
         print(json.dumps(result, ensure_ascii=False, indent=2))

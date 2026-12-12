@@ -39,7 +39,12 @@ export type MarketFilter = "ALL" | "SSE" | "SZSE" | "BSE";
 
 /* ==================== 1. market_sync（M1） ==================== */
 
-export type SyncScope = "market_close" | "post_disclosure" | "all";
+export type SyncScope = "market_close" | "post_disclosure" | "all" | "range";
+export type SyncStorageMode = "compact" | "full";
+export interface SyncPrefs {
+  years: number;
+  storage: SyncStorageMode;
+}
 
 export interface SyncTaskSummary {
   id: string;
@@ -74,6 +79,7 @@ export interface MarketSyncStatus {
   tasks: SyncTaskSummary[];
   coverage: TableCoverage[];
   gaps: string[];
+  prefs?: SyncPrefs;
 }
 
 export interface MarketSyncTriggerResult {
@@ -353,12 +359,23 @@ export interface DailyReviewLegacyResponse {
     dy: number | null;
     peCalc: number | null;
     dyCalc: number | null;
+    pe_fallback?: number | null;
+    dy_fallback?: number | null;
+    valuation_caliber?: "csindex_xls" | "csindex_perf_fallback" | null;
     y10: number | null;
     y10Date: string | null;
     ey: number | null;
     dySpread: number | null;
     eySpread: number | null;
-    series: { date: string; pe: number | null; dy: number | null; y10: number | null }[];
+    series: {
+      date: string;
+      pe: number | null;
+      dy: number | null;
+      y10: number | null;
+      pe_fallback?: number | null;
+      dy_fallback?: number | null;
+      valuation_caliber?: "csindex_xls" | "csindex_perf_fallback" | null;
+    }[];
     status: "observed" | "partial" | "missing";
     market: "CN";
     market_label: string;
@@ -387,8 +404,22 @@ export interface DailyReviewLegacyResponse {
   history_flows: LegacyHistoryFlows;
   public_history?: {
     day: string;
-    pools: {provider: "BaoStock" | "Dabanke"; limit_up: number; limit_down: number; broken: number;
-      highest_board: number | null; first_base: number | null; first_promoted: number | null; listed_match: number | null}[];
+    pools: {
+      provider: "BaoStock" | "Dabanke";
+      limit_up: number;
+      limit_down: number;
+      broken: number;
+      highest_board: number | null;
+      first_base: number | null;
+      first_promoted: number | null;
+      listed_match: number | null;
+      multi_board_count?: number | null;
+      yesterday_size?: number | null;
+      returned_size?: number | null;
+      mean_return_pct?: number | null;
+      median_return_pct?: number | null;
+      deep_loss5?: number | null;
+    }[];
     coverage: {active: number; matched: number; absent: number; differences: number; empty_trades: number} | null;
   } | null;
   shortline_history: {

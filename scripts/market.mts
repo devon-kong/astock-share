@@ -22,8 +22,30 @@ if (command === 'pit' && process.argv.length === 3) {
   if(run.error) console.error(run.error.message);
   process.exit(run.status ?? 1);
 }
+if (command === 'sync') {
+  const boot = spawnSync(paths.python, ['-m', 'stock_market.bootstrap'], {
+    cwd: ctx.repoRoot,
+    env: { ...process.env, VRA_MARKET_ROOT: paths.root, PYTHONPATH: ctx.repoRoot },
+    encoding: 'utf8',
+  });
+  if (boot.status !== 0) {
+    console.error(boot.error?.message ?? boot.stderr);
+    process.exit(1);
+  }
+  const run = spawnSync(
+    paths.python,
+    ['-m', 'stock_market.range_sync', '--db', paths.sqlite, ...process.argv.slice(3)],
+    {
+      cwd: ctx.repoRoot,
+      env: { ...process.env, VRA_MARKET_ROOT: paths.root, PYTHONPATH: ctx.repoRoot },
+      stdio: 'inherit',
+    },
+  );
+  if (run.error) console.error(run.error.message);
+  process.exit(run.status ?? 1);
+}
 if (!['init','refresh','status'].includes(command ?? '') || !['market_close','post_disclosure','all'].includes(scope) || extra.length) {
-  console.error('market.mts quality --help | init | pit | status | refresh [market_close|post_disclosure|all] | compact <new-sqlite-file>'); process.exit(2);
+  console.error('market.mts quality --help | init | pit | status | refresh [market_close|post_disclosure|all] | sync --years <1..10> [--storage compact|full] [--channel fast|slow|all] | compact <new-sqlite-file>'); process.exit(2);
 }
 if (command !== 'status') {
   const run=spawnSync(paths.python,['-m','stock_market.bootstrap'],{cwd:ctx.repoRoot,env:{...process.env,VRA_MARKET_ROOT:paths.root,PYTHONPATH:ctx.repoRoot},encoding:'utf8'});

@@ -552,6 +552,77 @@ class DisclosureGapRegressionTest(unittest.TestCase):
         self.assertIn("balance_identity", errors["balance"])
         self.assertEqual(values["financing_buy"], row["rzmre"])
 
+    def test_csindex_perf_history_and_never_overwrites_xls(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            db = tmp / "market.sqlite"
+            conn = sqlite3.connect(db)
+            conn.executescript("""
+                CREATE TABLE calendar_day(calendar_code TEXT, day TEXT, session TEXT);
+                CREATE TABLE vra_review_close(trade_date TEXT, kind TEXT, payload TEXT, PRIMARY KEY(trade_date, kind));
+                INSERT INTO calendar_day VALUES
+                  ('SSE','2024-12-30','full'),
+                  ('SSE','2024-12-31','full');
+            """)
+            # Seed 2024-12-31 with official XLS values: perf backfill MUST NOT touch or overwrite it!
+            xls_payload = {
+                "schema": 2, "kind": MV.VALUATION_KIND, "date": "2024-12-31",
+                "pe_total": 13.79, "pe_calculation": 15.12,
+                "dividend_yield_total_percent": 2.68, "dividend_yield_calculation_percent": 3.00,
+                "treasury_10y_percent": 1.68, "treasury_10y_date": "2024-12-31",
+                "metric_states": {"pe_total": "observed"}, "metrics": {}, "source_refs": [],
+            }
+            conn.execute("INSERT INTO vra_review_close VALUES('2024-12-31', ?, ?)",
+                         (MV.VALUATION_KIND, json.dumps(xls_payload)))
+            conn.commit()
+            conn.close()
+
+            http_calls = 0
+
+            def fake_http(url: str) -> bytes:
+                nonlocal http_calls
+                http_calls += 1
+                if "indexCode=000300" in url:
+                    data = [
+                        {"tradeDate": "20231229", "indexCode": "000300", "close": 3431.11, "peg": 11.20},
+                        {"tradeDate": "20241230", "indexCode": "000300", "close": 3981.03, "peg": 13.10},
+                        {"tradeDate": "20241231", "indexCode": "000300", "close": 3934.91, "peg": 12.95},
+                    ]
+                else:
+                    # H00300 grows 2.5% faster than 000300 over 1Y => implied DY = 2.5%
+                    data = [
+                        {"tradeDate": "20231229", "indexCode": "H00300", "close": 5000.0, "peg": 11.20},
+                        {"tradeDate": "20241230", "indexCode": "H00300", "close": 5000.0 * (3981.03 / 3431.11) * 1.025, "peg": 13.10},
+                        {"tradeDate": "20241231", "indexCode": "H00300", "close": 5000.0 * (3934.91 / 3431.11) * 1.025, "peg": 12.95},
+                    ]
+                return json.dumps({"code": "200", "msg": "success", "data": data}).encode("utf-8")
+
+            r1 = MV.backfill_csindex_perf(db, "2024-12-30", "2024-12-31", http_get=fake_http)
+            self.assertEqual(r1["missing"], 1)  # Only 2024-12-30 was missing
+            self.assertEqual(r1["written"], 1)
+            self.assertGreater(http_calls, 0)
+
+            p30 = fact_payload(db, "2024-12-30", MV.VALUATION_KIND)
+            self.assertEqual(p30["pe_perf_ttm"], 13.10)
+            self.assertAlmostEqual(p30["dividend_yield_tri_1y_percent"], 2.5, places=3)
+            self.assertIsNone(p30["pe_total"])
+            self.assertEqual(p30["metric_states"]["pe_perf_ttm"], "observed")
+            self.assertTrue(len(p30["source_refs"]) >= 1)
+
+            # 2024-12-31 XLS values strictly untouched
+            p31 = fact_payload(db, "2024-12-31", MV.VALUATION_KIND)
+            self.assertEqual(p31["pe_total"], 13.79)
+            self.assertEqual(p31["dividend_yield_total_percent"], 2.68)
+            self.assertNotIn("pe_perf_ttm", p31)
+
+            # Second run -> 0 missing, 0 HTTP fetches
+            before_calls = http_calls
+            r2 = MV.backfill_csindex_perf(db, "2024-12-30", "2024-12-31", http_get=fake_http)
+            self.assertTrue(r2["skipped"])
+            self.assertEqual(r2["missing"], 0)
+            self.assertEqual(r2["fetches"], 0)
+            self.assertEqual(http_calls, before_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

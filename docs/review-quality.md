@@ -74,3 +74,11 @@ VRA_MARKET_ROOT=/path/to/isolated-market python -m stock_market.connect_close 20
 - `free_breadth` 对照深交所逐股快照或通达信收盘和独立逐股行情，只补缺失的宽度读数。遇交易所挂牌数与摘牌生效日错位，`delisting_evidence` 需核对已归档公告摘要、证券代码、生效日和相邻开市日完整代码集合。日报挂牌原值继续保留。
 
 交付前应备份市场库、对象库、原件及相关状态。回放后逐日比较成交集合、净额、分档、行业及全国合计、既有事实未变和重复导入零新增。切换时同时保留两份明细库及其关联的原件，核对摘要。重启后另跑正式 SQL 和接口验收。全量检查的原始来源缺口仍应进入队列，独立样本不得关闭同日的原口径缺口。
+
+## 精简存储模式（`compact`）与冷明细裁剪
+
+- `stock_market.storage_compact` 提供两张紧凑表：
+  - `security_name_span`：将历史 `dated-names/*.json` 压缩为按 `(symbol, valid_from, valid_to)` 连续区间表，读端优先查表，缺失时无缝回退至 `dated-names/*.json`。
+  - `sector_daily_stats`：按 `(trade_date, market_scope, dimension, scope_id)` 存储与 `money_flow.ts` 完全同口径的板块/行业日统计及大单买卖前 3 只；`money_flow.ts` 优先读此表，缺失时回退 `stock_money_flow_daily`。
+- `prune_cold_stock_flow(db, keep_days=5)` 在裁剪早于最近 `keep_days` 个交易日的 `stock_money_flow_daily` 前，会逐日校验 `market_money_flow_daily(ALL_A)`、`sector_daily_stats`、`sina_flow_quality` 与 `vra_review_close(flow_day / history_flow_day)` 均已齐全；任一项缺失即拒绝裁剪该日。
+- `review_quality` 识别精简聚合日：当某日 `stock_money_flow_daily` 已按策略裁剪且上述四类汇总/质量/收盘事实齐全时，不误报为 `missing_row`；需要单只个股历史明细时，经 `stock_market.ondemand_stock_flow` 按需拉取并仅作轻量 LRU/TTL 临时缓存。

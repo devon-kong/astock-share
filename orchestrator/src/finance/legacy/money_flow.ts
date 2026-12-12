@@ -22,9 +22,65 @@ function stockPeriod(d:LegacyData, from:string, to:string) {
   return {sql:sql+` UNION ALL SELECT ${stockFields},return_pct FROM vra_stock_flow s WHERE trade_date BETWEEN ? AND ?
     AND NOT EXISTS (SELECT 1 FROM stock_money_flow_daily a WHERE a.trade_date=s.trade_date)`,args:[from,to,from,to]};
 }
+function sectorsFromCompact(d:LegacyData,dates:string[],market:Market,industry:string|undefined,base:number|null) {
+  const date=dates.at(-1);
+  if (!date) return null;
+  if (!d.all("SELECT 1 FROM sqlite_schema WHERE name='sector_daily_stats' AND type='table'",[],"行业日统计表").length) return null;
+  const rows=d.all(
+    `SELECT trade_date,dimension,scope_id,stock_count,traded_count,net_minor,super_net_minor,large_net_minor,
+       amount_minor,covered,positive,top3_minor,comparable,up_count,ew_return_pct,top_buy_json,top_sell_json
+     FROM sector_daily_stats WHERE market_scope=? AND trade_date BETWEEN ? AND ?`,
+    [SCOPE[market],dates[0]!,date],
+    "板块与行业紧凑日统计",
+  );
+  if (!rows.some(r=>r.trade_date===date)) return null;
+  const by=new Map(rows.map(r=>[`${r.dimension}/${key(r.trade_date,r.scope_id)}`,r]));
+  const coverage=(r?: Row)=>r && r.covered === r.traded_count ? pct(num(r.positive),num(r.traded_count)) : null;
+  const up=(r?: Row)=>pct(num(r?.up_count),num(r?.comparable));
+  const rowAmt=(r?: Row)=>yuan(r?.amount_minor);
+  const relevance=(r:Row)=>{
+    const day=dates.map(dt=>by.get(`${r.dimension}/${key(dt,r.scope_id)}`));
+    const complete=day.length === 5 && day.every(v=> (rowAmt(v) ?? 0)>0);
+    const large_net_5d=complete ? sum(day.map(largeNet)) : null;
+    const rets=day.map(v=>num(v?.ew_return_pct));
+    const ret=complete && rets.every(v=>v!==null) ? 100*(rets.reduce<number>((x,v)=>x*(1+v!/100),1)-1) : null;
+    const l=largeNet(r), amt=rowAmt(r);
+    return {dimension:r.dimension === "board" ? "board" as const : "industry" as const,name:r.dimension === "board" ? boardLabels[String(r.scope_id)] ?? String(r.scope_id) : String(r.scope_id),
+      stock_count:num(r.stock_count)!,traded_count:num(r.traded_count)!,large_net:l,total_net:totalNet(r),amount:amt,intensity_1d_pct:pct(l,amt),intensity_5d_pct:complete ? pct(large_net_5d,sum(day.map(rowAmt))) : null,
+      large_net_5d,buy_coverage_pct:coverage(r),top3_share_pct:pct(yuan(r.top3_minor) ?? (r.covered===r.traded_count && r.positive===0 ? 0 : null),l===null ? null : Math.abs(l)),excess_5d_pct:ret!==null && base!==null ? ret-base : null,up_ratio_pct:up(r)};
+  };
+  const out=rows.filter(r=>r.trade_date === date).map(relevance).sort((a,b)=>(b.large_net ?? -Infinity)-(a.large_net ?? -Infinity) || a.name.localeCompare(b.name));
+  const boards=out.filter(r=>r.dimension === "board"),industries=out.filter(r=>r.dimension === "industry");
+  const it=industry ? industries.find(r=>r.name===industry) : null;
+  let drilldown=null;
+  if(it && industry) {
+    const cur=by.get(`industry/${key(date,industry)}`);
+    const series_5d=dates.map(dt=>{const r=by.get(`industry/${key(dt,industry)}`); return {date:dt,large_net:largeNet(r),buy_coverage_pct:coverage(r),up_ratio_pct:up(r)};});
+    const names=stockNames(d.paths.root,date,d);
+    const parseTop=(raw:unknown)=>{
+      if (typeof raw !== "string" || !raw) return [];
+      try {
+        const arr=JSON.parse(raw);
+        if (!Array.isArray(arr)) return [];
+        return arr.map((x:Record<string,unknown>)=>({
+          symbol:String(x.symbol),
+          name:names.get(String(x.symbol)) ?? (typeof x.name === "string" ? x.name : null),
+          large_net:num(x.large_net),
+          return_pct:num(x.return_pct),
+          amount:num(x.amount),
+        }));
+      } catch { return []; }
+    };
+    drilldown={industry,kpis:{large_net_5d:it.large_net_5d,intensity_5d_pct:it.intensity_5d_pct,avg_buy_coverage_pct:series_5d.length===5 ? mean(series_5d.map(r=>r.buy_coverage_pct)) : null,excess_5d_pct:it.excess_5d_pct},series_5d,
+      top_buy:parseTop(cur?.top_buy_json),top_sell:parseTop(cur?.top_sell_json)};
+  } else if(industry) d.gap("该交易日及市场没有所选行业的逐股归档");
+  return {boards,industries,drilldown};
+}
 function sectors(d:LegacyData,dates:string[],market:Market,industry:string|undefined,base:number|null) {
   const date=dates.at(-1);
   if (!date) return {boards:[],industries:[],drilldown:null};
+  const compact=sectorsFromCompact(d,dates,market,industry,base);
+  if (compact) return compact;
   const stockFilter=venue(market) ? " AND scope_id=?" : "";
   const period=stockPeriod(d,dates[0]!,date);
   const args=[...period.args,...(venue(market) ? [SCOPE[market]] : [])];
@@ -65,7 +121,7 @@ function sectors(d:LegacyData,dates:string[],market:Market,industry:string|undef
     const list=d.all(`WITH archive AS (${daily.sql}) SELECT symbol,${S_BIG} big,return_pct,(${stockMeasure}) amount FROM archive
       WHERE trade_date=? AND industry=? AND (${stockMeasure})>0${stockFilter} ORDER BY big DESC,symbol`,[...daily.args,date,industry,...(venue(market)?[SCOPE[market]]:[])],"行业个股明细");
     const series_5d=dates.map(dt=>{const r=by.get(`industry/${key(dt,industry)}`); return {date:dt,large_net:largeNet(r),buy_coverage_pct:coverage(r),up_ratio_pct:up(r)};});
-    const names=stockNames(d.paths.root,date);
+    const names=stockNames(d.paths.root,date,d);
     const stock=(r:Row)=>({symbol:String(r.symbol),name:names.get(String(r.symbol)) ?? null,large_net:yuan(r.big),return_pct:num(r.return_pct),amount:yuan(r.amount)});
     drilldown={industry,kpis:{large_net_5d:it.large_net_5d,intensity_5d_pct:it.intensity_5d_pct,avg_buy_coverage_pct:series_5d.length===5 ? mean(series_5d.map(r=>r.buy_coverage_pct)) : null,excess_5d_pct:it.excess_5d_pct},series_5d,
       top_buy:list.filter(r=>(num(r.big) ?? 0)>0).slice(0,3).map(stock),top_sell:list.filter(r=>(num(r.big) ?? 0)<0).reverse().slice(0,3).map(stock)};
@@ -137,12 +193,17 @@ export async function moneyFlow(ctx:ServiceContext,q:Record<string,string>,abort
     const headline=large===null ? `${LABEL[market]}没有可核验的大单净额` : `${date} ${LABEL[market]}大单${large<0?"净流出":large>0?"净流入":"净额"} ${money(large)}`;
     const bullets=[total===null ? "全单净额缺少记录。" : `全单净额 ${total<0?"−":""}${money(total)}。`,chosen.margin_date && chosen.margin_net!==null ? `${chosen.margin_date} 融资净额 ${chosen.margin_net<0?"−":""}${money(chosen.margin_net)}。` : "没有可核验的融资披露。"];
     const detailSources=["SELECT max(trade_date) AS day FROM stock_money_flow_daily WHERE trade_date<=?"+(venue(market) ? " AND scope_id=?" : "")];
-    const dateArgs=venue(market) ? [date,SCOPE[market]] : [date];
+    const detailArgs: string[] = [...(venue(market) ? [date,SCOPE[market]] : [date])];
     if (d.all("SELECT 1 FROM sqlite_schema WHERE name='vra_stock_flow' AND type='table'",[],"逐股补充归档").length) {
-      detailSources.push(detailSources[0]!.replace("stock_money_flow_daily","vra_stock_flow"));
+      detailSources.push("SELECT max(trade_date) AS day FROM vra_stock_flow WHERE trade_date<=?"+(venue(market) ? " AND scope_id=?" : ""));
+      detailArgs.push(...(venue(market) ? [date,SCOPE[market]] : [date]));
+    }
+    if (d.all("SELECT 1 FROM sqlite_schema WHERE name='sector_daily_stats' AND type='table'",[],"行业日统计表").length) {
+      detailSources.push("SELECT max(trade_date) AS day FROM sector_daily_stats WHERE trade_date<=? AND market_scope=?");
+      detailArgs.push(date, SCOPE[market]);
     }
     const latest_detail_date=text(d.all(`SELECT max(day) day FROM (${detailSources.join(" UNION ALL ")})`,
-      detailSources.flatMap(()=>dateArgs),"逐股明细归档日")[0]?.day);
+      detailArgs,"逐股明细归档日")[0]?.day);
     const lastNet = [...funds.values()].filter(row => row.scope_id === SCOPE[market] && largeNet(row)!==null).map(row => String(row.trade_date)).sort().at(-1);
     const latest_flow_date = [latest_detail_date,lastNet].filter((dt): dt is string => !!dt).sort().at(-1) ?? null;
     const source_note=current ? flowQualityNote(flow_quality ?? undefined,current) : null;

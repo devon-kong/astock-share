@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { JobDeferred, type JobContext, type JobResult } from "../../notify.ts";
 import { ServiceError, type ServiceContext } from "../../service.ts";
@@ -6,8 +6,39 @@ import { LegacyData, accessible, chinaDay, choice, invalidateLegacyCache, num, o
 import { retryPendingCloseFacts } from "../review_snapshot.ts";
 import { claimSync, readSyncState } from "./sync_lock.ts";
 
-const SCOPES = ["market_close", "post_disclosure", "all"] as const;
+const SCOPES = ["market_close", "post_disclosure", "all", "range"] as const;
 export type SyncScope = typeof SCOPES[number];
+const STORAGE_MODES = ["compact", "full"] as const;
+export type SyncStorageMode = typeof STORAGE_MODES[number];
+export type SyncPrefs = { years: number; storage: SyncStorageMode };
+const DEFAULT_PREFS: SyncPrefs = { years: 1, storage: "compact" };
+
+function prefsPath(syncFile: string | null): string | null {
+  return syncFile ? path.join(path.dirname(syncFile), "sync-prefs.json") : null;
+}
+
+function readSyncPrefs(syncFile: string | null): SyncPrefs {
+  const file = prefsPath(syncFile);
+  if (!file) return { ...DEFAULT_PREFS };
+  try {
+    const raw = obj(JSON.parse(readFileSync(file, "utf8")));
+    const y = typeof raw.years === "number" && Number.isInteger(raw.years) && raw.years >= 1 && raw.years <= 10
+      ? raw.years : DEFAULT_PREFS.years;
+    const s = raw.storage === "compact" || raw.storage === "full" ? raw.storage : DEFAULT_PREFS.storage;
+    return { years: y, storage: s };
+  } catch {
+    return { ...DEFAULT_PREFS };
+  }
+}
+
+function writeSyncPrefs(syncFile: string | null, prefs: SyncPrefs): void {
+  const file = prefsPath(syncFile);
+  if (!file) return;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(prefs, null, 2), "utf8");
+  } catch { /* non-fatal preference persistence */ }
+}
 type Task = { id: string; label: string; args: string[]; timeout: number };
 type TaskSummary = { id: string; label: string; status: "ok" | "failed" | "skipped" | "running"; started_at: string | null; finished_at: string | null; exit_code: number | null; summary: string };
 type StatusFile = { current_scope: SyncScope | null; last_run_at: string; last_ok_at: string | null; last_error: string | null; db_latest_day: string | null; running: boolean; tasks: TaskSummary[] };
@@ -43,9 +74,10 @@ export function marketSyncStatus(ctx: ServiceContext, includeCoverage = true) {
       return { table,label,min_date:text(r?.min_date),max_date:text(r?.max_date),rows:num(r?.n) ?? 0 };
     }) : [];
     const days = d.days();
+    const prefs = readSyncPrefs(d.syncFile);
     return { available:d.available, legacy_root:d.paths.root,sqlite_exists:d.sqliteExists,unlocks_exists:d.unlocksExists,python_exists:d.pythonExists,
       db_latest_day:days.at(-1) ?? null,running:busy,current_scope:busy ? scope : null,last_run_at:text(state.last_run_at),last_ok_at:text(state.last_ok_at),
-      last_error:interrupted ? "上一进程中断" : text(state.last_error),tasks,coverage,gaps:d.gaps };
+      last_error:interrupted ? "上一进程中断" : text(state.last_error),tasks,coverage,gaps:d.gaps,prefs };
   } finally { d.close(); }
 }
 
@@ -99,7 +131,27 @@ function taskPlan(scope: SyncScope, closeDay: string, latest: string | null, asO
   ];
   return scope === "market_close" ? close : scope === "post_disclosure" ? disclosure : [...close,...disclosure];
 }
-type Options = { runner?: typeof runProcess; now?: Date; scheduledDay?: string; confirmedCloseDay?: string; flowDay?: string; signal?: AbortSignal };
+type Options = {
+  runner?: typeof runProcess;
+  now?: Date;
+  scheduledDay?: string;
+  confirmedCloseDay?: string;
+  flowDay?: string;
+  years?: number;
+  storage?: SyncStorageMode;
+  signal?: AbortSignal;
+};
+function rangeTaskPlan(sqlitePath: string, years: number, storage: SyncStorageMode): Task[] {
+  const modeLabel = storage === "compact" ? "精简模式" : "完整审计模式";
+  return [
+    cmd("range_fast", `快通道增量补齐（近 ${years} 年 · ${modeLabel}）`, [
+      "-m", "stock_market.range_sync", "--db", sqlitePath, "--years", String(years), "--storage", storage, "--channel", "fast",
+    ], 25),
+    cmd("range_slow", `慢通道资金流增量补齐（近 ${years} 年 · ${modeLabel}）`, [
+      "-m", "stock_market.range_sync", "--db", sqlitePath, "--years", String(years), "--storage", storage, "--channel", "slow",
+    ], 45),
+  ];
+}
 export function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options) {
   const old = marketSyncStatus(ctx);
   const response = (accepted: boolean,already_running: boolean,message: string,status = old, completion: Promise<string | null> | null = null) =>
@@ -129,12 +181,28 @@ export function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Opt
         return response(false,false,"请选择已收盘的交易日补取资金");
       }
     }
+    const savedPrefs = readSyncPrefs(p.syncFile);
+    const effectiveYears = opts.years ?? savedPrefs.years;
+    const effectiveStorage: SyncStorageMode = opts.storage ?? savedPrefs.storage;
+    if (opts.years !== undefined || opts.storage !== undefined) {
+      writeSyncPrefs(p.syncFile, { years: effectiveYears, storage: effectiveStorage });
+    }
+    const gapDays = old.db_latest_day && day > old.db_latest_day
+      ? Math.round((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${old.db_latest_day}T00:00:00Z`)) / 86_400_000)
+      : 0;
+    const useRange = !opts.flowDay && (
+      scope === "range"
+      || opts.years !== undefined
+      || (scope === "all" && (!old.db_latest_day || gapDays > 7))
+    );
     const tasks = opts.flowDay
       ? [cmd("stock_flow",`${opts.flowDay} 逐股与行业资金`,["-c",stockFlow,opts.flowDay,opts.flowDay,"force"],12)]
-      : taskPlan(scope,day,old.db_latest_day,today,disclosureDay,flowLatest);
-    if (!opts.flowDay) tasks.push(cmd("review_facts","已收盘短线快照归档",["-m","stock_market.review_facts","--day",day,
+      : useRange
+        ? rangeTaskPlan(p.paths.sqlite, effectiveYears, effectiveStorage)
+        : taskPlan(scope,day,old.db_latest_day,today,disclosureDay,flowLatest);
+    if (!opts.flowDay && !useRange) tasks.push(cmd("review_facts","已收盘短线快照归档",["-m","stock_market.review_facts","--day",day,
       "--replay-snapshots",path.join(ctx.dataRoot,"snapshots"),"--saved-close",path.join(ctx.dataRoot,"shortline","review-close.json"),"--db",p.paths.sqlite,"--rolling"],8));
-    if (!opts.flowDay) tasks.push(cmd("review_quality","复盘逐项查缺",["-m","stock_market.review_queue","--through",day,"--shortline-root",ctx.dataRoot,
+    if (!opts.flowDay && !useRange) tasks.push(cmd("review_quality","复盘逐项查缺",["-m","stock_market.review_queue","--through",day,"--shortline-root",ctx.dataRoot,
       ...(scope === "market_close" ? [] : ["--retry"])],15));
     const state: StatusFile = { current_scope:scope,last_run_at:now.toISOString(),last_ok_at:null,last_error:null,db_latest_day:old.db_latest_day,running:true,
       tasks:tasks.map(({id,label})=>({id,label,status:"skipped",started_at:null,finished_at:null,exit_code:null,summary:"等待运行"})) };
@@ -187,7 +255,7 @@ export function startMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Opt
       }
       return state.last_error;
     })();
-    return response(true,false,"同步已启动",{...old,running:true,current_scope:scope,last_run_at:state.last_run_at,last_ok_at:state.last_ok_at,last_error:null,tasks:state.tasks.map(s => ({...s}))},promise);
+    return response(true,false,"同步已启动",{...old,running:true,current_scope:scope,last_run_at:state.last_run_at,last_ok_at:state.last_ok_at,last_error:null,prefs:{years:effectiveYears,storage:effectiveStorage},tasks:state.tasks.map(s => ({...s}))},promise);
   } finally { p.close(); }
 }
 export function triggerMarketSync(ctx: ServiceContext, scope: SyncScope, opts: Options = {}) {
@@ -199,13 +267,29 @@ export async function marketSyncView(ctx: ServiceContext, q: Record<string,strin
   return marketSyncStatus(ctx, q.coverage !== "0");
 }
 export function marketSyncAct(ctx: ServiceContext, body: unknown) {
-  const v = obj(body).scope;
+  const b = obj(body);
+  const v = b.scope;
   if (v !== undefined && (typeof v !== "string" || !SCOPES.includes(v as SyncScope))) throw new ServiceError("bad_request","无效的同步范围");
-  const day = obj(body).flow_date;
+  const day = b.flow_date;
   if (day !== undefined && (v !== "market_close" || !validDay(day))) throw new ServiceError("bad_request","资金补取日期或范围无效");
-  return triggerMarketSync(ctx,choice(v as string | undefined,SCOPES,"all"),{flowDay:day as string | undefined});
+  let years: number | undefined;
+  if (b.years !== undefined) {
+    if (typeof b.years !== "number" || !Number.isInteger(b.years) || b.years < 1 || b.years > 10) {
+      throw new ServiceError("bad_request","回溯年限必须为 1 到 10 的整数");
+    }
+    years = b.years;
+  }
+  let storage: SyncStorageMode | undefined;
+  if (b.storage !== undefined) {
+    if (typeof b.storage !== "string" || !STORAGE_MODES.includes(b.storage as SyncStorageMode)) {
+      throw new ServiceError("bad_request","存储模式必须为 compact 或 full");
+    }
+    storage = b.storage as SyncStorageMode;
+  }
+  const chosenScope = years !== undefined && v === undefined ? "range" : choice(v as string | undefined,SCOPES,"all");
+  return triggerMarketSync(ctx,chosenScope,{flowDay:day as string | undefined,years,storage});
 }
-export async function legacySyncJob(j: JobContext, scope: Exclude<SyncScope,"all">): Promise<JobResult> {
+export async function legacySyncJob(j: JobContext, scope: Exclude<SyncScope,"all" | "range">): Promise<JobResult> {
   const { result, completion } = startMarketSync(j.ctx,scope,{ now:j.now,scheduledDay:j.day,signal:j.signal });
   if (result.already_running) throw new JobDeferred(result.message);
   if (!completion) throw new ServiceError("sync_unavailable",result.message);

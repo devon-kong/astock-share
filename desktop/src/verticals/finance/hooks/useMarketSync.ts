@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { backend } from "@/lib/backend";
-import type { MarketSyncStatus, SyncScope } from "@/lib/legacyTypes";
+import type { MarketSyncStatus, SyncScope, SyncStorageMode } from "@/lib/legacyTypes";
 
 export function useMarketSync() {
   const [status, setStatus] = useState<MarketSyncStatus | null>(null);
@@ -36,14 +36,17 @@ export function useMarketSync() {
     return () => { ac.abort(); clearTimeout(timer); };
   }, [status?.running]);
 
-  const start = useCallback(async (scope: SyncScope, flowDate?: string) => {
+  const start = useCallback(async (
+    scope: SyncScope,
+    opts?: string | { flowDate?: string; years?: number; storage?: SyncStorageMode },
+  ) => {
     if (pending.current || status?.running) return;
     pending.current = true;
     seq.current++;
     setStarting(true);
     setMessage("");
     try {
-      const res = await backend.triggerMarketSync(scope, flowDate);
+      const res = await backend.triggerMarketSync(scope, opts);
       setStatus(res.status);
       setMessage(res.message);
     } catch (error) {

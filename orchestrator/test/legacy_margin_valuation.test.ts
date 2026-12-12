@@ -290,3 +290,34 @@ test("history reads only the session window and independently selects latest rol
     assert.equal(d.gaps.includes("收盘补充归档格式异常"),false,"窗口外坏行不能被反序列化");
   } finally { db.close();d.close(); }
 });
+
+test("valuationHistory exposes csindex_perf_fallback without conflating with csindex_xls", (t) => {
+  const d=fixture(t); const db=new DatabaseSync(d.paths.sqlite);
+  try {
+    const xlsDay = days.at(-1)!;
+    const perfDay = "2026-12-01";
+    db.prepare("INSERT OR REPLACE INTO vra_review_close VALUES(?,?,?)").run(
+      perfDay,
+      "index_valuation",
+      JSON.stringify({
+        schema: 2, kind: "index_valuation", date: perfDay,
+        pe_total: null, pe_calculation: null,
+        dividend_yield_total_percent: null, dividend_yield_calculation_percent: null,
+        pe_perf_ttm: 13.10, dividend_yield_tri_1y_percent: 2.38,
+        treasury_10y_percent: 1.72, treasury_10y_date: perfDay,
+        status: "partial",
+      }),
+    );
+    const vPerf = valuationHistory(d, perfDay, days, 0);
+    assert.equal(vPerf.pe, null, "pe must stay null when XLS is absent");
+    assert.equal(vPerf.dy, null, "dy must stay null when XLS is absent");
+    assert.equal(vPerf.pe_fallback, 13.10);
+    assert.equal(vPerf.dy_fallback, 2.38);
+    assert.equal(vPerf.valuation_caliber, "csindex_perf_fallback");
+    assert.equal(vPerf.y10, 1.72);
+
+    const vXls = valuationHistory(d, xlsDay, days, 5);
+    assert.equal(vXls.valuation_caliber, "csindex_xls");
+    assert.ok(vXls.pe !== null);
+  } finally { db.close(); d.close(); }
+});

@@ -127,7 +127,7 @@ function Stat({ k, v, sub, tone, title, tip }: { k: string; v: ReactNode; sub?: 
   </div>;
 }
 
-export function DailyReview() {
+export function DailyReview({ initialLegacy = null }: { initialLegacy?: DailyReviewLegacyResponse | null } = {}) {
   const [searchParams, setSearchParams] = useSearchParams();
   const urlDateRaw = searchParams.get("date");
   const todayShanghai = shanghaiDay();
@@ -163,7 +163,7 @@ export function DailyReview() {
   // Today's explicit date and the latest entry keep the live page behavior.
   const isHistorical = selectedDate !== null && selectedDate < todayShanghai;
   const legacyRequestDay = selectedDate;
-  const [legacyResponse, setLegacy] = useState<DailyReviewLegacyResponse | null>(null);
+  const [legacyResponse, setLegacy] = useState<DailyReviewLegacyResponse | null>(initialLegacy);
   // 切换日期后，不能在新查询返回前把上一屏的历史库读数挂在新日期下。
   const legacy = !invalidDate && legacyResponse?.meta.requested_date === legacyRequestDay && legacyResponse.market === market && legacyResponse.meta.is_historical === isHistorical ? legacyResponse : null;
   const [legacyLoading, setLegacyLoading] = useState(false);
@@ -247,12 +247,36 @@ export function DailyReview() {
   const R = useMemo(() => parseReview(pageMeta), [pageMeta]);
   const palette = usePalette();
 
+  const [syncYears, setSyncYears] = useState<number>(1);
+  const [syncStorage, setSyncStorage] = useState<"compact" | "full">("compact");
+  const syncPrefsLoaded = useRef(false);
+  useEffect(() => {
+    if (!syncPrefsLoaded.current && syncStatus?.prefs) {
+      setSyncYears(syncStatus.prefs.years);
+      setSyncStorage(syncStatus.prefs.storage);
+      syncPrefsLoaded.current = true;
+    }
+  }, [syncStatus?.prefs]);
   const legacyDay = legacy?.meta.resolved_date;
   const bseClosed = market === "BSE" && Boolean(legacyDay) && legacyDay! < "2021-11-15";
   const sh = legacy?.shortline_history;
   const shAll = market === "ALL" && sh?.available ? sh : undefined;
+  const pubPools = market === "ALL" ? (legacy?.public_history?.pools ?? []) : [];
+  const pubDabanke = pubPools.find(p => p.provider === "Dabanke");
+  const pubBaostock = pubPools.find(p => p.provider === "BaoStock");
+  const pubLabel = (provider: "BaoStock" | "Dabanke") =>
+    provider === "Dabanke" ? "打板客口径 · 非东财原池" : "BaoStock 沪深非ST复算 · 非东财原池";
+  const shLimitFallback = !shAll || (shAll.limit_up == null && shAll.limit_down == null)
+    ? (pubDabanke ?? pubBaostock ?? null) : null;
+  const shBoardFallback = shAll?.highest_board == null
+    ? ((pubDabanke?.highest_board != null ? pubDabanke : null)
+      ?? (pubBaostock?.highest_board != null ? pubBaostock : null)) : null;
+  const shYestFallback = !shAll || (shAll.money_effect_avg_ret == null && shAll.money_effect_median_ret == null)
+    ? ((pubDabanke && (pubDabanke.mean_return_pct != null || pubDabanke.median_return_pct != null) ? pubDabanke : null)
+      ?? (pubBaostock && (pubBaostock.mean_return_pct != null || pubBaostock.median_return_pct != null) ? pubBaostock : null)) : null;
   const histMargin = legacy?.margin_history;
   const histVal = legacy?.valuation_history;
+  const useValPerfFallback = Boolean(isHistorical && histVal && histVal.pe == null && (histVal.pe_fallback != null || histVal.dy_fallback != null));
   const historicalMultiBoardCount = shAll && shAll.limit_up != null &&
     (shAll.boards_complete ?? shAll.boards.reduce((n, b) => n + b.count, 0) === shAll.limit_up)
     ? shAll.boards.filter(b => b.board >= 2).reduce((n, b) => n + b.count, 0)
@@ -659,7 +683,7 @@ export function DailyReview() {
           <RefreshCw className={cn("h-3.5 w-3.5", ((!isHistorical && !dataReady) || legacyLoading) && "animate-spin")} /> 刷新
         </button>
 
-        {/* 历史库同步状态与一键手动同步 */}
+        {/* 历史库同步状态与 1-10 年增量同步配置 */}
         <div className="ml-auto flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           {syncStatus && (
             <span title={syncStatus.last_ok_at ? `上次成功同步：${syncStatus.last_ok_at}` : "尚未记录同步时间"}>
@@ -667,16 +691,71 @@ export function DailyReview() {
               {syncStatus.last_ok_at && ` · 同步于 ${new Date(syncStatus.last_ok_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`}
             </span>
           )}
-          <button
-            type="button"
-            onClick={() => void sync.start("all")}
-            disabled={sync.busy}
-            className="inline-flex items-center gap-1 rounded-lg border border-border/60 px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
-            title="触发历史数据库增量同步"
-          >
-            <Database className={cn("h-3 w-3", sync.busy && "animate-pulse text-primary")} />
-            {syncStatus?.running ? "同步中…" : "手动同步"}
-          </button>
+          <details className="relative">
+            <summary
+              className="inline-flex cursor-pointer list-none items-center gap-1 rounded-lg border border-border/60 px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground"
+              title="选择 1-10 年回溯范围与存储模式并触发增量同步"
+            >
+              <Database className={cn("h-3 w-3", sync.busy && "animate-pulse text-primary")} />
+              {syncStatus?.running ? "同步中…" : "手动同步"}
+            </summary>
+            <div className="absolute right-0 z-30 mt-1.5 w-72 space-y-2.5 rounded-xl border border-border bg-card p-3 text-xs text-foreground shadow-lg">
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-muted-foreground" htmlFor="daily-review-sync-years">
+                  回溯范围
+                </label>
+                <select
+                  id="daily-review-sync-years"
+                  aria-label="回溯范围"
+                  value={syncYears}
+                  onChange={(e) => setSyncYears(Number(e.target.value))}
+                  disabled={sync.busy}
+                  className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-xs"
+                >
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((y) => (
+                    <option key={y} value={y}>近 {y} 年</option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[11px] font-medium text-muted-foreground" htmlFor="daily-review-sync-storage">
+                  存储模式
+                </label>
+                <select
+                  id="daily-review-sync-storage"
+                  aria-label="存储模式"
+                  value={syncStorage}
+                  onChange={(e) => setSyncStorage(e.target.value === "full" ? "full" : "compact")}
+                  disabled={sync.busy}
+                  className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-xs"
+                >
+                  <option value="compact">精简模式（默认，个股按需拉取）</option>
+                  <option value="full">完整审计模式</option>
+                </select>
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                已有日期不重复拉取，仅补缺失/新增交易日
+              </p>
+              <div className="flex items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => void sync.start("range", { years: syncYears, storage: syncStorage })}
+                  disabled={sync.busy}
+                  className="flex-1 rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                >
+                  {syncStatus?.running ? "同步中…" : `按近 ${syncYears} 年增量同步`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void sync.start("all")}
+                  disabled={sync.busy}
+                  className="rounded-lg border border-border/60 px-2 py-1.5 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
+                >
+                  日常增量
+                </button>
+              </div>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -836,31 +915,54 @@ export function DailyReview() {
             }
           />
 
-          {/* 历史态把同一业务日的可用事实接到同名顶卡；没有的字段明确留空，不用实时值或净买入代替 */}
+          {/* 历史态把同一业务日的可用事实接到同名顶卡；没有的字段明确留空，不用实时值或净买入代替；东财原池缺失时仅在全市场历史态显式标注公开复算口径 */}
           <Stat
             k={`涨停 / 跌停${legacySuffix}`}
-            v={isHistorical ? (shAll ? <><span className="text-danger">{shAll.limit_up ?? "—"}</span> / <span className="text-success">{shAll.limit_down ?? "—"}</span></> : "—")
+            v={isHistorical
+              ? (shAll && (shAll.limit_up != null || shAll.limit_down != null)
+                ? <><span className="text-danger">{shAll.limit_up ?? "—"}</span> / <span className="text-success">{shAll.limit_down ?? "—"}</span></>
+                : shLimitFallback
+                  ? <><span className="text-danger">{shLimitFallback.limit_up ?? "—"}</span> / <span className="text-success">{shLimitFallback.limit_down ?? "—"}</span></>
+                  : "—")
               : S ? <><span className="text-danger">{S.zt ?? "—"}</span> / <span className="text-success">{S.dt ?? "—"}</span></> : "—"}
             sub={isHistorical
-              ? (shAll && (shAll.limit_up != null || shAll.limit_down != null || shAll.broken != null || shAll.broken_rate != null) ? <>炸板 {shAll.broken ?? "—"} · 封板率 {shAll.broken_rate != null ? `${((1 - shAll.broken_rate) * 100).toFixed(1)}%` : "—"} · 全国池 · {shAll.date ?? legacyDay}</>
-                : market === "ALL" ? "该日全国涨停/跌停池未归档" : "该日分所涨停池未归档；全国池不混入")
+              ? (shAll && (shAll.limit_up != null || shAll.limit_down != null || shAll.broken != null || shAll.broken_rate != null)
+                ? <>炸板 {shAll.broken ?? "—"} · 封板率 {shAll.broken_rate != null ? `${((1 - shAll.broken_rate) * 100).toFixed(1)}%` : "—"} · 全国池 · {shAll.date ?? legacyDay}</>
+                : shLimitFallback
+                  ? <>炸板 {shLimitFallback.broken ?? "—"} · 封板率 {shLimitFallback.limit_up + shLimitFallback.broken > 0 ? `${((shLimitFallback.limit_up / (shLimitFallback.limit_up + shLimitFallback.broken)) * 100).toFixed(1)}%` : "—"} · {pubLabel(shLimitFallback.provider)}</>
+                  : market === "ALL" ? "该日全国涨停/跌停池未归档" : "该日分所涨停池未归档；全国池不混入")
               : S ? <>炸板 {S.zb ?? "—"} · 封板率 {shareText(S.sealRate)}</> : ovDone ? "没取到" : "加载中"}
           />
           <Stat
             k={`连板高度${legacySuffix}`}
             title={SPECULATION_RULE}
-            v={isHistorical ? (shAll?.highest_board != null ? `${shAll.highest_board} 板` : "—") : S?.maxBoards != null ? `${S.maxBoards} 板` : "—"}
+            v={isHistorical
+              ? (shAll?.highest_board != null ? `${shAll.highest_board} 板`
+                : shBoardFallback?.highest_board != null ? `${shBoardFallback.highest_board} 板` : "—")
+              : S?.maxBoards != null ? `${S.maxBoards} 板` : "—"}
             sub={isHistorical
-              ? (historicalMultiBoardCount != null ? <>2 板及以上 {historicalMultiBoardCount} 只 · 日期 {legacyDay}</> : "该日缺少完整连板分布")
+              ? (shAll?.highest_board != null
+                ? (historicalMultiBoardCount != null ? <>2 板及以上 {historicalMultiBoardCount} 只 · 日期 {legacyDay}</> : "该日缺少完整连板分布")
+                : shBoardFallback
+                  ? <>{shBoardFallback.multi_board_count != null ? <>2 板及以上 {shBoardFallback.multi_board_count} 只 · </> : null}{pubLabel(shBoardFallback.provider)}</>
+                  : "该日缺少完整连板分布")
               : S ? <>2 板及以上 {S.lianban ?? "—"} 只{S.label && <> · 题材热度 <span className="text-primary">{S.label}</span></>}</> : ovDone ? "没取到" : "加载中"}
           />
           <Stat
             k={`昨日涨停今日${legacySuffix}`}
             v={isHistorical
-              ? (shAll ? <span className={pctColor(shAll.money_effect_avg_ret)}>平均 {pctText(shAll.money_effect_avg_ret)} / 中位 {pctText(shAll.money_effect_median_ret)}</span> : "—")
+              ? (shAll && (shAll.money_effect_avg_ret != null || shAll.money_effect_median_ret != null)
+                ? <span className={pctColor(shAll.money_effect_avg_ret)}>平均 {pctText(shAll.money_effect_avg_ret)} / 中位 {pctText(shAll.money_effect_median_ret)}</span>
+                : shYestFallback
+                  ? <span className={pctColor(shYestFallback.mean_return_pct ?? null)}>平均 {pctText(shYestFallback.mean_return_pct ?? null)} / 中位 {pctText(shYestFallback.median_return_pct ?? null)}</span>
+                  : "—")
               : <span className={pctColor(S?.yesterday?.avg)}>{pctText(S?.yesterday?.avg)}</span>}
             sub={isHistorical
-              ? (shAll && (shAll.money_effect_sample != null || shAll.money_effect_avg_ret != null || shAll.money_effect_median_ret != null || shAll.promotion_rate != null) ? <>平均与中位不可互换 · 样本 {shAll.money_effect_sample ?? "—"} 只 · 1进2 {shareText(shAll.promotion_rate)}</> : "该日昨日涨停池未归档")
+              ? (shAll && (shAll.money_effect_sample != null || shAll.money_effect_avg_ret != null || shAll.money_effect_median_ret != null || shAll.promotion_rate != null)
+                ? <>平均与中位不可互换 · 样本 {shAll.money_effect_sample ?? "—"} 只 · 1进2 {shareText(shAll.promotion_rate)}</>
+                : shYestFallback
+                  ? <>样本 {shYestFallback.returned_size ?? shYestFallback.yesterday_size ?? "—"} 只 · 1进2 {shareText(shYestFallback.first_base && shYestFallback.first_base > 0 && shYestFallback.first_promoted != null ? shYestFallback.first_promoted / shYestFallback.first_base : null)} · {pubLabel(shYestFallback.provider)}</>
+                  : "该日昨日涨停池未归档")
               : S?.yesterday ? <>平均涨跌 · 上涨占比 {shareText(S.yesterday.upShare)} · 晋级 {shareText(S.promotionAll?.rate)}</> : ovDone ? "没取到" : "加载中"}
           />
           <Stat
@@ -883,11 +985,18 @@ export function DailyReview() {
           />
           <Stat
             k={`沪深300${isHistorical ? legacySuffix : !isHistorical && V?.date ? ` · ${V.date.slice(5)}` : ""}${isHistorical ? " · 跨沪深两市" : ""}`}
-            title="市盈率、股息率来自中证官网(总股本口径);10 年国债来自中债。只是收益率的差,不是估值判断"
-            v={isHistorical ? (histVal?.pe != null ? `${histVal.pe} 倍` : "—") : V?.pe != null ? `${V.pe} 倍` : "—"}
+            title={useValPerfFallback
+              ? "当日中证官网 XLS 未覆盖，展示中证历史接口 PE-TTM 与 1 年全收益推导股息率（非官网 XLS 总股本口径）；10 年国债来自中债。"
+              : "市盈率、股息率来自中证官网(总股本口径);10 年国债来自中债。只是收益率的差,不是估值判断"}
+            v={isHistorical
+              ? (histVal?.pe != null ? `${histVal.pe} 倍`
+                : useValPerfFallback && histVal?.pe_fallback != null ? `${histVal.pe_fallback} 倍` : "—")
+              : V?.pe != null ? `${V.pe} 倍` : "—"}
             sub={isHistorical
               ? (histVal
-                ? <>股息率 {histVal.dy ?? "—"}% · 10 年国债 {histVal.y10 ?? "—"}%{histVal.metric_states?.treasury_10y_percent === "retained" ? <span className="text-warning">（沿用上次）</span> : null} · 截至 {histVal.as_of ?? legacyDay} · 中证/中债</>
+                ? (useValPerfFallback
+                  ? <>股息率 {histVal.dy_fallback != null ? `${histVal.dy_fallback.toFixed(2)}%` : "—"} · 10 年国债 {histVal.y10 ?? "—"}%{histVal.metric_states?.treasury_10y_percent === "retained" ? <span className="text-warning">（沿用上次）</span> : null} · 截至 {histVal.as_of ?? legacyDay} · 中证历史(PE-TTM/全收益股息) · 中债</>
+                  : <>股息率 {histVal.dy ?? "—"}% · 10 年国债 {histVal.y10 ?? "—"}%{histVal.metric_states?.treasury_10y_percent === "retained" ? <span className="text-warning">（沿用上次）</span> : null} · 截至 {histVal.as_of ?? legacyDay} · 中证/中债</>)
                 : "历史沪深300估值未归档")
               : V ? <>股息率 {V.dy ?? "—"}% · 10 年国债 {V.y10 ?? "—"}%</> : ovDone ? "没取到" : "加载中"}
           />

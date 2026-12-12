@@ -16,8 +16,8 @@ import { createApiServer } from "../src/api.ts";
 import { API_COOKIE } from "../src/brand.ts";
 import { assistantTools, ledgerInsertMany, repoRootFromHere, type ServiceContext } from "../src/service.ts";
 import { LegacyData, invalidateLegacyCache, closeIdleLegacyReaders, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
-import { marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
-import { applyPoolBuckets, dailyReview } from "../src/finance/legacy/review.ts";
+import { marketSyncAct, marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
+import { applyPoolBuckets, dailyReview, publicHistory } from "../src/finance/legacy/review.ts";
 import { flowArchive, fundamentals, marketFlows, largeNet, key } from "../src/finance/legacy/market.ts";
 import { marketTrends } from "../src/finance/legacy/trends.ts";
 import { moneyFlow } from "../src/finance/legacy/money_flow.ts";
@@ -1132,4 +1132,80 @@ test("historical Sina-history-roster flowQualityNote uses independent roster wor
   const note=res.plain_summary.source_note ?? '';
   assert.match(note,/以独立历史名册为准.*4\/10.*与独立收盘价不同.*日内高低区间核验/);
   assert.doesNotMatch(note,/东财/);
+});
+
+test("publicHistory exposes extended free_pool_summary fields and tolerates legacy schema", async t => {
+  const {ctx,sqlite}=fixture(t,"unused");
+  const db=new DatabaseSync(sqlite);
+  db.exec(`CREATE TABLE free_pool_summary(
+    trade_date TEXT NOT NULL, provider TEXT NOT NULL, limit_up INTEGER NOT NULL, limit_down INTEGER NOT NULL,
+    broken INTEGER NOT NULL, highest_board INTEGER, first_base INTEGER, first_promoted INTEGER, listed_match INTEGER,
+    artifact_sha256 TEXT NOT NULL, multi_board_count INTEGER, yesterday_size INTEGER, returned_size INTEGER,
+    mean_return_pct REAL, median_return_pct REAL, deep_loss5 INTEGER, PRIMARY KEY(trade_date,provider));
+    INSERT INTO free_pool_summary VALUES('2024-12-31','BaoStock',45,6,12,5,40,8,1,'sha',10,50,48,1.85,1.2,4);`);
+  db.close();
+  const d=new LegacyData(ctx);
+  try {
+    const pub = publicHistory(d, "2024-12-31");
+    assert.ok(pub);
+    assert.equal(pub.pools.length, 1);
+    const p = pub.pools[0]!;
+    assert.equal(p.provider, "BaoStock");
+    assert.equal(p.multi_board_count, 10);
+    assert.equal(p.yesterday_size, 50);
+    assert.equal(p.returned_size, 48);
+    assert.equal(p.mean_return_pct, 1.85);
+    assert.equal(p.median_return_pct, 1.2);
+    assert.equal(p.deep_loss5, 4);
+  } finally { d.close(); }
+});
+
+test("moneyFlow reads sector_daily_stats and security_name_span with exact parity when stock_money_flow_daily is pruned", async t => {
+  const {ctx,sqlite}=fixture(t,"unused");
+  const db=new DatabaseSync(sqlite);
+  db.exec(`INSERT INTO index_daily VALUES ('000001.SH','2026-12-07');
+    CREATE TABLE market_money_flow_daily(trade_date,dimension,scope_id,net_minor,super_net_minor,large_net_minor);
+    INSERT INTO market_money_flow_daily VALUES ('2026-12-07','market','ALL_A',900,650,350);
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+      super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+    CREATE TABLE sina_flow_quality(trade_date,scope_id,traded_count,price_differences,tencent_compared,tencent_differences,
+      same_day_sides,side_amount_differences,valuation_snapshot_id,source_through);
+    INSERT INTO sina_flow_quality VALUES ('2026-12-07','ALL_A',3,0,0,0,3,0,1,'2026-12-08T00:00:00Z');
+    CREATE TABLE security_name_span(symbol TEXT, security_name TEXT, valid_from TEXT, valid_to TEXT, source_provider TEXT, source_sha256 TEXT, PRIMARY KEY(symbol,valid_from));
+    INSERT INTO security_name_span VALUES ('sh600001','浦发银行','2020-01-01','2026-12-31','SSE','sha');
+    CREATE TABLE sector_daily_stats(
+      trade_date TEXT, market_scope TEXT, dimension TEXT, scope_id TEXT,
+      stock_count INTEGER, traded_count INTEGER, net_minor INTEGER, super_net_minor INTEGER, large_net_minor INTEGER,
+      amount_minor INTEGER, covered INTEGER, positive INTEGER, top3_minor INTEGER,
+      comparable INTEGER, up_count INTEGER, ew_return_pct REAL, top_buy_json TEXT, top_sell_json TEXT,
+      PRIMARY KEY(trade_date,market_scope,dimension,scope_id));
+    INSERT INTO sector_daily_stats VALUES (
+      '2026-12-07','ALL_A','industry','银行',4,3,900,650,350,5700,3,2,1300,3,2,1.333333,
+      '[{"symbol":"sh600001","large_net":9,"return_pct":2,"amount":30}]',
+      '[{"symbol":"sh600002","large_net":-3,"return_pct":-1,"amount":15}]'
+    );
+    INSERT INTO sector_daily_stats VALUES (
+      '2026-12-07','ALL_A','board','SSE_MAIN_A',3,2,500,400,200,4500,2,1,900,2,1,0.5,NULL,NULL
+    );`);
+  db.close();
+  const res = await moneyFlow(ctx, { date: "2026-12-07", market: "ALL", industry: "银行" });
+  assert.equal(res.latest_detail_date, "2026-12-07");
+  assert.equal(res.boards.length, 1);
+  assert.equal(res.boards[0]!.name, "沪市主板");
+  assert.equal(res.industries.length, 1);
+  assert.equal(res.industries[0]!.name, "银行");
+  assert.equal(res.industries[0]!.large_net, 10);
+  assert.equal(res.industries[0]!.total_net, 9);
+  assert.ok(res.drilldown);
+  assert.equal(res.drilldown.top_buy[0]!.symbol, "sh600001");
+  assert.equal(res.drilldown.top_buy[0]!.name, "浦发银行");
+  assert.equal(res.drilldown.top_sell[0]!.symbol, "sh600002");
+});
+
+test("marketSyncAct validates years (1..10) and storage (compact|full) strictly", t => {
+  const {ctx}=fixture(t,"unused");
+  assert.throws(() => marketSyncAct(ctx, { scope: "range", years: 0 }), /回溯年限必须为 1 到 10 的整数/);
+  assert.throws(() => marketSyncAct(ctx, { scope: "range", years: 11 }), /回溯年限必须为 1 到 10 的整数/);
+  assert.throws(() => marketSyncAct(ctx, { scope: "range", years: 2.5 }), /回溯年限必须为 1 到 10 的整数/);
+  assert.throws(() => marketSyncAct(ctx, { scope: "range", years: 3, storage: "invalid" }), /存储模式必须为 compact 或 full/);
 });

@@ -50,6 +50,139 @@ def pack_external(root, db, external, table, column, provider):
                 db.execute(f'UPDATE {table} SET {column}=? WHERE {column}=? AND sha256=?',(key,path,digest))
 
 
+FREE_POOL_SUMMARY_EXTRA_COLUMNS = (
+    ("multi_board_count", "INTEGER"),
+    ("yesterday_size", "INTEGER"),
+    ("returned_size", "INTEGER"),
+    ("mean_return_pct", "REAL"),
+    ("median_return_pct", "REAL"),
+    ("deep_loss5", "INTEGER"),
+)
+
+
+def ensure_free_pool_summary_schema(db: sqlite3.Connection) -> None:
+    """Create or migrate free_pool_summary with extended shortline fields."""
+    db.execute("""CREATE TABLE IF NOT EXISTS free_pool_summary(
+        trade_date TEXT NOT NULL,provider TEXT NOT NULL CHECK(provider IN ('BaoStock','Dabanke')),
+        limit_up INTEGER NOT NULL,limit_down INTEGER NOT NULL,broken INTEGER NOT NULL,highest_board INTEGER,
+        first_base INTEGER,first_promoted INTEGER,listed_match INTEGER,artifact_sha256 TEXT NOT NULL,
+        multi_board_count INTEGER,yesterday_size INTEGER,returned_size INTEGER,
+        mean_return_pct REAL,median_return_pct REAL,deep_loss5 INTEGER,
+        PRIMARY KEY(trade_date,provider),CHECK(first_promoted<=first_base)
+        ) WITHOUT ROWID""")
+    existing = {row[1] for row in db.execute("PRAGMA table_info(free_pool_summary)").fetchall()}
+    for col, typ in FREE_POOL_SUMMARY_EXTRA_COLUMNS:
+        if col not in existing:
+            db.execute(f"ALTER TABLE free_pool_summary ADD COLUMN {col} {typ}")
+
+
+def _baostock_multi_board_map(pools_conn: sqlite3.Connection) -> dict[str, int]:
+    tables = {row[0] for row in pools_conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "baostock_boards" in tables:
+        return {
+            str(day): int(total)
+            for day, total in pools_conn.execute(
+                "SELECT day, sum(members) FROM baostock_boards WHERE board >= 2 GROUP BY day"
+            ).fetchall()
+            if total is not None
+        }
+    if "baostock_pool_members" in tables:
+        return {
+            str(day): int(total)
+            for day, total in pools_conn.execute(
+                "SELECT day, count(*) FROM baostock_pool_members WHERE upper_close = 1 AND streak >= 2 GROUP BY day"
+            ).fetchall()
+        }
+    return {}
+
+
+def _dabanke_multi_board_map(pools_conn: sqlite3.Connection) -> dict[str, int]:
+    tables = {row[0] for row in pools_conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    if "dabanke_members" not in tables:
+        return {}
+    return {
+        str(day): int(total)
+        for day, total in pools_conn.execute(
+            "SELECT day, count(*) FROM dabanke_members WHERE board >= 2 AND status = 'success' GROUP BY day"
+        ).fetchall()
+    }
+
+
+def backfill_pool_summary_fields(market_db, pools_db) -> dict[str, int]:
+    """Idempotently upgrade existing free_pool_summary rows from pools SQLite."""
+    close_market = not isinstance(market_db, sqlite3.Connection)
+    close_pools = not isinstance(pools_db, sqlite3.Connection)
+    mdb = sqlite3.connect(market_db) if close_market else market_db
+    pdb = sqlite3.connect(Path(pools_db).resolve().as_uri() + "?mode=ro", uri=True) if close_pools else pools_db
+    try:
+        ensure_free_pool_summary_schema(mdb)
+        bs_multi = _baostock_multi_board_map(pdb)
+        dbk_multi = _dabanke_multi_board_map(pdb)
+        pools_tables = {row[0] for row in pdb.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        updated = 0
+        with mdb:
+            if "baostock_daily_pools" in pools_tables:
+                cols = {row[1] for row in pdb.execute("PRAGMA table_info(baostock_daily_pools)").fetchall()}
+                has_yest = {"yesterday_size", "returned_size", "mean_return_pct", "median_return_pct", "deep_loss5"} <= cols
+                if has_yest:
+                    rows = pdb.execute(
+                        "SELECT day, yesterday_size, returned_size, mean_return_pct, median_return_pct, deep_loss5 "
+                        "FROM baostock_daily_pools WHERE limit_up IS NOT NULL"
+                    ).fetchall()
+                    for day, y_size, r_size, mean_r, med_r, deep5 in rows:
+                        day_s = str(day)
+                        mb = bs_multi.get(day_s, 0)
+                        cur = mdb.execute(
+                            """UPDATE free_pool_summary
+                               SET multi_board_count=?, yesterday_size=?, returned_size=?,
+                                   mean_return_pct=?, median_return_pct=?, deep_loss5=?
+                               WHERE trade_date=? AND provider='BaoStock'
+                                 AND (multi_board_count IS NOT ? OR yesterday_size IS NOT ?
+                                      OR returned_size IS NOT ? OR mean_return_pct IS NOT ?
+                                      OR median_return_pct IS NOT ? OR deep_loss5 IS NOT ?)""",
+                            (mb, y_size, r_size, mean_r, med_r, deep5,
+                             day_s, mb, y_size, r_size, mean_r, med_r, deep5),
+                        )
+                        updated += cur.rowcount
+                else:
+                    for day_s, mb in bs_multi.items():
+                        cur = mdb.execute(
+                            """UPDATE free_pool_summary SET multi_board_count=?
+                               WHERE trade_date=? AND provider='BaoStock' AND multi_board_count IS NOT ?""",
+                            (mb, day_s, mb),
+                        )
+                        updated += cur.rowcount
+            if "dabanke_daily" in pools_tables:
+                dbk_cols = {row[1] for row in pdb.execute("PRAGMA table_info(dabanke_daily)").fetchall()}
+                if {"yesterday_members", "yesterday_returns"} <= dbk_cols:
+                    for day, y_mem, y_ret in pdb.execute(
+                        "SELECT day, yesterday_members, yesterday_returns FROM dabanke_daily"
+                    ).fetchall():
+                        day_s = str(day)
+                        mb = dbk_multi.get(day_s)
+                        cur = mdb.execute(
+                            """UPDATE free_pool_summary
+                               SET multi_board_count=COALESCE(?, multi_board_count),
+                                   yesterday_size=COALESCE(?, yesterday_size),
+                                   returned_size=COALESCE(?, returned_size)
+                               WHERE trade_date=? AND provider='Dabanke'
+                                 AND ((? IS NOT NULL AND multi_board_count IS NOT ?)
+                                      OR (? IS NOT NULL AND yesterday_size IS NOT ?)
+                                      OR (? IS NOT NULL AND returned_size IS NOT ?))""",
+                            (mb, y_mem, y_ret, day_s, mb, mb, y_mem, y_mem, y_ret, y_ret),
+                        )
+                        updated += cur.rowcount
+        return {"updated": updated}
+    finally:
+        if close_pools:
+            pdb.close()
+        if close_market:
+            mdb.close()
+
+
 def publish_pools(root, db, source, output):
     """Pin the alternative scopes and keep the upstream drill-down evidence locally."""
     output.touch(exist_ok=False)
@@ -62,25 +195,33 @@ def publish_pools(root, db, source, output):
     with output.open('rb') as f:
         digest=file_digest(f,'sha256').hexdigest()
     db.execute('ATTACH ? AS pools',(output.resolve().as_uri()+'?mode=ro',))
-    with db:
-        db.execute("""CREATE TABLE IF NOT EXISTS free_pool_summary(
-            trade_date TEXT NOT NULL,provider TEXT NOT NULL CHECK(provider IN ('BaoStock','Dabanke')),
-            limit_up INTEGER NOT NULL,limit_down INTEGER NOT NULL,broken INTEGER NOT NULL,highest_board INTEGER,
-            first_base INTEGER,first_promoted INTEGER,listed_match INTEGER,artifact_sha256 TEXT NOT NULL,
-            PRIMARY KEY(trade_date,provider),CHECK(first_promoted<=first_base)
-            ) WITHOUT ROWID""")
-        db.execute("""INSERT INTO free_pool_summary
-            SELECT d.day,'BaoStock',d.limit_up,d.limit_down,d.broken,d.highest_board,
-             p.cohort_size,CASE WHEN p.unresolved=0 THEN p.promoted END,d.exchange_counts_reconciled,?
-            FROM pools.baostock_daily_pools d LEFT JOIN pools.baostock_promotion p
-             ON p.day=d.day AND p.previous_board=1 WHERE d.limit_up IS NOT NULL
-            UNION ALL SELECT day,'Dabanke',limit_up_non_st,limit_down_all_with_st,broken_non_st,
-             highest_board,promotion_first_base,promotion_first_promoted,NULL,?
-            FROM pools.dabanke_daily""",(digest,digest))
-        if db.execute("""SELECT 1 FROM free_pool_summary f LEFT JOIN calendar_day c
-                ON c.calendar_code='SSE' AND c.day=f.trade_date AND c.session IN ('full','half')
-                WHERE c.day IS NULL OR f.trade_date<'2015-01-01' LIMIT 1""").fetchone():
-            raise ValueError('历史候选交易日异常')
+    try:
+        with db:
+            ensure_free_pool_summary_schema(db)
+            db.execute("""INSERT INTO free_pool_summary(
+                trade_date,provider,limit_up,limit_down,broken,highest_board,
+                first_base,first_promoted,listed_match,artifact_sha256,
+                multi_board_count,yesterday_size,returned_size,mean_return_pct,median_return_pct,deep_loss5)
+                SELECT d.day,'BaoStock',d.limit_up,d.limit_down,d.broken,d.highest_board,
+                 p.cohort_size,CASE WHEN p.unresolved=0 THEN p.promoted END,d.exchange_counts_reconciled,?,
+                 coalesce((SELECT sum(b.members) FROM pools.baostock_boards b WHERE b.day=d.day AND b.board>=2), 0),
+                 d.yesterday_size,d.returned_size,d.mean_return_pct,d.median_return_pct,d.deep_loss5
+                FROM pools.baostock_daily_pools d LEFT JOIN pools.baostock_promotion p
+                 ON p.day=d.day AND p.previous_board=1 WHERE d.limit_up IS NOT NULL
+                UNION ALL SELECT d.day,'Dabanke',d.limit_up_non_st,d.limit_down_all_with_st,d.broken_non_st,
+                 d.highest_board,d.promotion_first_base,d.promotion_first_promoted,NULL,?,
+                 (SELECT count(*) FROM pools.dabanke_members m WHERE m.day=d.day AND m.board>=2 AND m.status='success'),
+                 d.yesterday_members,d.yesterday_returns,NULL,NULL,NULL
+                FROM pools.dabanke_daily d""",(digest,digest))
+            if db.execute("""SELECT 1 FROM free_pool_summary f LEFT JOIN calendar_day c
+                    ON c.calendar_code='SSE' AND c.day=f.trade_date AND c.session IN ('full','half')
+                    WHERE c.day IS NULL OR f.trade_date<'2015-01-01' LIMIT 1""").fetchone():
+                raise ValueError('历史候选交易日异常')
+    finally:
+        try:
+            db.execute('DETACH pools')
+        except sqlite3.Error:
+            pass
 
 
 def export_names(root, history, market):

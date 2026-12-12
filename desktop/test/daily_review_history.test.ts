@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createElement } from "react";
 import { textOf, withRenderer } from "./helpers/render.ts";
 
 const legacy = {
@@ -100,5 +101,67 @@ test("历史复盘独立列出公开样本、真实零、候选覆盖和口径�
     assert.match(result, /价格不同 300/);
     assert.match(result, /未完全核对/);
     assert.doesNotMatch(render("2018-05-23"), /独立样本/);
+  });
+});
+
+test("历史回看顶部 KPI 卡：东财原池缺口显式展示公开复算口径、沪深300展示中证历史口径，且同步面板支持 1-10 年与精简模式", async (t) => {
+  await withRenderer(async (r) => {
+    const { MemoryRouter } = await r.load("react-router-dom");
+    const { AiPageProvider } = await r.load("/src/core/ai/pageContext.tsx");
+    const { DailyReview } = await r.load("/src/verticals/finance/pages/DailyReview.tsx");
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-12T08:00:00Z") });
+    const histLegacy = {
+      ...legacy,
+      meta: { ...legacy.meta, requested_date: "2024-12-31", resolved_date: "2024-12-31", is_historical: true },
+      shortline_history: {
+        available: false, date: "2024-12-31", limit_up: null, limit_down: null, broken: null, broken_rate: null,
+        highest_board: null, boards: [], promotion_base: null, promotion_promoted: null, promotion_rate: null,
+        money_effect_sample: null, money_effect_avg_ret: null, money_effect_median_ret: null, deep_loss5: null,
+        dragon_rows: null, dragon_stocks: null, dragon_detail_pointer: null, dragon_detail_available: false,
+        fetched_at: null, note: "无东财原池",
+      },
+      public_history: {
+        day: "2024-12-31",
+        pools: [{
+          provider: "BaoStock" as const, limit_up: 45, limit_down: 6, broken: 15, highest_board: 5,
+          first_base: 40, first_promoted: 8, listed_match: 1,
+          multi_board_count: 10, yesterday_size: 50, returned_size: 48,
+          mean_return_pct: 1.85, median_return_pct: 1.2, deep_loss5: 4,
+        }],
+        coverage: null,
+      },
+      valuation_history: {
+        date: "2024-12-31", pe: null, dy: null, peCalc: null, dyCalc: null,
+        pe_fallback: 13.10, dy_fallback: 2.38, valuation_caliber: "csindex_perf_fallback" as const,
+        y10: 1.68, y10Date: "2024-12-31", ey: null, dySpread: null, eySpread: null, series: [],
+        status: "partial" as const, market: "CN" as const, market_label: "沪深300（跨沪深两市）",
+        index_code: "000300", index_name: "沪深300", unit_pe: "倍", unit_yield: "%",
+        source: "csindex_perf", source_label: "中证历史", source_url: null, source_window: null,
+        fetched_at: null, as_of: "2024-12-31", revision: 1, missing: [], missing_days: 0,
+        coverage: { archived: 0, expected: 1 }, note: "中证历史",
+      },
+    };
+    const html = r.html(() => createElement(
+      MemoryRouter,
+      { initialEntries: ["/daily-review?date=2024-12-31"] },
+      createElement(AiPageProvider, null, createElement(DailyReview, { initialLegacy: histLegacy as never })),
+    ), {});
+    const text = textOf(html);
+    // 1. Shortline 3 KPI cards show BaoStock fallback values + explicit non-Eastmoney label
+    assert.match(text, /45 \/ 6/);
+    assert.match(text, /5 板/);
+    assert.match(text, /2 板及以上 10 只/);
+    assert.match(text, /平均 \+1\.85% \/ 中位 \+1\.20%/);
+    assert.match(text, /BaoStock 沪深非ST复算 · 非东财原池/);
+    // 2. CSI 300 KPI card shows perf fallback values + explicit subtitle
+    assert.match(text, /13\.1 倍/);
+    assert.match(text, /股息率 2\.38%/);
+    assert.match(text, /中证历史\(PE-TTM\/全收益股息\) · 中债/);
+    // 3. 1-10Y range selector, storage mode selector, and deduplication note
+    assert.match(text, /近 1 年/);
+    assert.match(text, /近 10 年/);
+    assert.match(text, /精简模式（默认，个股按需拉取）/);
+    assert.match(text, /完整审计模式/);
+    assert.match(text, /已有日期不重复拉取，仅补缺失\/新增交易日/);
   });
 });

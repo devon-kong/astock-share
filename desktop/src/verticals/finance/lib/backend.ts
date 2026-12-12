@@ -411,8 +411,15 @@ export const backend = {
   closeIndustryFlow: (day: string, signal: AbortSignal) =>
     call<PageBlock | null>(`/view/review_dashboard?date=${encodeURIComponent(day)}`, { signal }),
   marketSyncStatus: (signal?: AbortSignal) => call<MarketSyncStatus>("/view/market_sync?coverage=0", { signal }),
-  triggerMarketSync: (scope: SyncScope = "all", flowDate?: string) =>
-    call<MarketSyncTriggerResult>("/view/market_sync", { method: "POST", body: JSON.stringify({ scope, flow_date: flowDate }) }),
+  triggerMarketSync: (
+    scope: SyncScope = "all",
+    opts?: string | { flowDate?: string; years?: number; storage?: "compact" | "full" },
+  ) => {
+    const payload = typeof opts === "string"
+      ? { scope, flow_date: opts }
+      : { scope, flow_date: opts?.flowDate, years: opts?.years, storage: opts?.storage };
+    return call<MarketSyncTriggerResult>("/view/market_sync", { method: "POST", body: JSON.stringify(payload) });
+  },
   /** M2: 每日复盘历史与全维度视图 */
   dailyReviewLegacy: (params: { date?: string; market?: MarketFilter } = {}, signal?: AbortSignal) => {
     const q = new URLSearchParams();
