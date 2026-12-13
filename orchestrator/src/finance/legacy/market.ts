@@ -1,5 +1,6 @@
 import { readMarketArchive } from "./archive.ts";
 import { LegacyData, cached, change, chinaDay, choice, num, obj, pct, sum, text, yuan, type Row } from "./db.ts";
+import { decodePayloadJson } from "./payload_codec.ts";
 
 export const MARKETS = ["ALL","SSE","SZSE","BSE"] as const;
 export type Market = typeof MARKETS[number];
@@ -51,13 +52,15 @@ export function fundamentals(d: LegacyData, from: string, to: string) {
     const hasRevision = d.all(`SELECT 1 FROM sqlite_schema WHERE name='review_fact_revision' AND type='table'`).length > 0;
     if (hasReview && hasRevision && dates.length) {
       const rev = new Map(d.all(`SELECT trade_date,version FROM review_fact_revision WHERE trade_date IN (${dates.map(()=>"?").join(",")})`, dates, "宽度修订号").map(r => [String(r.trade_date), num(r.version)]));
-      const cached = new Map(d.all(`SELECT trade_date,payload FROM vra_review_close WHERE kind='flow_day' AND trade_date IN (${dates.map(()=>"?").join(",")})`, dates, "窄日宽度").map(r => [String(r.trade_date), String(r.payload)]));
+      const cached = new Map(d.all(`SELECT trade_date,payload FROM vra_review_close WHERE kind='flow_day' AND trade_date IN (${dates.map(()=>"?").join(",")})`, dates, "窄日宽度").map(r => [String(r.trade_date), r.payload]));
       const left = new Set(dates);
       for (const day of dates) {
         const raw = cached.get(day);
-        if (!raw) continue;
+        if (raw === undefined || raw === null) continue;
         try {
-          const p = obj(JSON.parse(raw)) as Record<string, unknown>;
+          const decoded = decodePayloadJson(raw);
+          if (decoded === null) continue;
+          const p = obj(decoded) as Record<string, unknown>;
           if (num(p.schema) !== 1 || p.date !== day || num(p.revision) !== (rev.get(day) ?? 0)) continue;
           const b = obj(p.breadth);
           const dayScopes = [...quality.keys()].filter(k => k.slice(0,10) === day)
@@ -163,8 +166,9 @@ export function closeSupplements(d: LegacyData, from: string, to: string, kind: 
   if (!exists.length) return [];
   return d.all("SELECT trade_date,payload FROM vra_review_close WHERE kind=? AND trade_date BETWEEN ? AND ?",
     [kind,from,to], "收盘补充归档").flatMap(row => {
-    try { return [{ date: String(row.trade_date), payload: obj(JSON.parse(String(row.payload))) }]; }
-    catch { d.gap("收盘补充归档格式异常"); return []; }
+    const parsed = decodePayloadJson(row.payload);
+    if (parsed === null) { d.gap("收盘补充归档格式异常"); return []; }
+    return [{ date: String(row.trade_date), payload: obj(parsed) }];
   });
 }
 
@@ -223,7 +227,9 @@ export function flowArchive(d: LegacyData, from: string, to: string): Map<string
         const date = String(row.trade_date);
         if (!expected.has(date)) continue;
         try {
-          const p = obj(JSON.parse(String(row.payload))) as Record<string, unknown>;
+          const decoded = decodePayloadJson(row.payload);
+          if (decoded === null) continue;
+          const p = obj(decoded) as Record<string, unknown>;
           const rev = revision.get(date) ?? 0;
           if (num(p.schema) !== 1 || p.date !== date || num(p.revision) !== rev) continue;
           const breadth = new Map<string, FlowBreadthRow>();

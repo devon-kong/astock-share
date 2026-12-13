@@ -77,8 +77,9 @@ VRA_MARKET_ROOT=/path/to/isolated-market python -m stock_market.connect_close 20
 
 ## 精简存储模式（`compact`）与冷明细裁剪
 
-- `stock_market.storage_compact` 提供两张紧凑表：
+- `stock_market.storage_compact` 提供紧凑表与 Tier 3 透明压缩：
   - `security_name_span`：将历史 `dated-names/*.json` 压缩为按 `(symbol, valid_from, valid_to)` 连续区间表，读端优先查表，缺失时无缝回退至 `dated-names/*.json`。
-  - `sector_daily_stats`：按 `(trade_date, market_scope, dimension, scope_id)` 存储与 `money_flow.ts` 完全同口径的板块/行业日统计及大单买卖前 3 只；`money_flow.ts` 优先读此表，缺失时回退 `stock_money_flow_daily`。
+  - `sector_daily_stats`（v2）+ `sector_dict`：以整数 `market_scope_id` 与字典 `sector_id` 存储与 `money_flow.ts` 完全同口径的板块/行业日统计，并将行业大单买卖前 3 只压缩存入 `top_flows_blob`；`money_flow.ts` 与 `review_quality` 兼容 v1/v2 双读，缺失时回退 `stock_money_flow_daily`。
+  - `vra_review_close` 透明压缩：长度 `>= 256` 字节的 JSON 载荷经 `payload_codec` 透明以 `ZLIB\x01` BLOB 存储，所有 Python/TS 读端统一解码并兼容历史纯文本行；存量库可通过 `python -m stock_market.storage_compact tier3-migrate --db <path> [--vacuum]` 幂等迁移。
 - `prune_cold_stock_flow(db, keep_days=5)` 在裁剪早于最近 `keep_days` 个交易日的 `stock_money_flow_daily` 前，会逐日校验 `market_money_flow_daily(ALL_A)`、`sector_daily_stats`、`sina_flow_quality` 与 `vra_review_close(flow_day / history_flow_day)` 均已齐全；任一项缺失即拒绝裁剪该日。
 - `review_quality` 识别精简聚合日：当某日 `stock_money_flow_daily` 已按策略裁剪且上述四类汇总/质量/收盘事实齐全时，不误报为 `missing_row`；需要单只个股历史明细时，经 `stock_market.ondemand_stock_flow` 按需拉取并仅作轻量 LRU/TTL 临时缓存。

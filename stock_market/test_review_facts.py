@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from stock_market.payload_codec import decode_payload_json
 from stock_market.review_facts import build, build_close_package, ensure_revision_triggers, publish_flow_day, publish, replay_snapshots, sync_recent
 
 
@@ -46,7 +47,7 @@ class ReviewFactsTest(unittest.TestCase):
             self.assertEqual(replay_snapshots(tmp, db, days[2])["written"], 2)
             self.assertEqual(replay_snapshots(tmp, db, days[2])["written"], 0)
             with sqlite3.connect(db) as conn:
-                rows = {day: json.loads(payload) for day, payload in conn.execute("SELECT trade_date,payload FROM vra_review_close")}
+                rows = {day: decode_payload_json(payload) for day, payload in conn.execute("SELECT trade_date,payload FROM vra_review_close")}
             self.assertEqual(rows[days[0]]["highest_board"], 2)
             self.assertIsNone(rows[days[0]]["limit_down"])
             self.assertEqual(rows[days[1]]["dragon_rows"], 0)
@@ -82,7 +83,7 @@ class ReviewFactsTest(unittest.TestCase):
             self.assertEqual([r["date"] for r in second["attempted"]], [days[-1], days[1]])
             self.assertEqual(calls.count(("dragon", days[-1])), 1)
             with sqlite3.connect(db) as conn:
-                rows = {day: json.loads(payload) for day, payload in conn.execute("SELECT trade_date,payload FROM vra_review_close")}
+                rows = {day: decode_payload_json(payload) for day, payload in conn.execute("SELECT trade_date,payload FROM vra_review_close")}
             self.assertEqual(len(rows), 3)
             self.assertEqual(rows[days[0]]["dragon_rows"], 7)
             self.assertIsNone(rows[days[0]]["limit_up"])
@@ -105,7 +106,7 @@ class ReviewFactsTest(unittest.TestCase):
             self.assertFalse(publish(db, complete, content_only=True)["written"])
             self.assertFalse(publish(db, initial, content_only=True)["written"])
             with sqlite3.connect(db) as conn:
-                stored = json.loads(conn.execute("select payload from vra_review_close").fetchone()[0])
+                stored = decode_payload_json(conn.execute("select payload from vra_review_close").fetchone()[0])
             self.assertEqual(stored["dragon_rows"], 69)
             self.assertEqual(stored["dragon_detail_pointer"], "raw/dragon-original.json")
             self.assertTrue(stored["dragon_detail_available"])
@@ -136,7 +137,7 @@ class ReviewFactsTest(unittest.TestCase):
                                "fetched_at": "2026-12-09T21:00:00+08:00", "digest": "x"})
             res = publish(db, incomplete)
             with sqlite3.connect(db) as conn:
-                merged = json.loads(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
+                merged = decode_payload_json(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
             self.assertTrue(res["written"])
             self.assertEqual((merged["dragon_rows"], merged["dragon_stocks"]), (69, 59))
             self.assertEqual(merged["limit_down"], 0)
@@ -144,7 +145,7 @@ class ReviewFactsTest(unittest.TestCase):
             stale.update({"limit_up": 7, "fetched_at": "2026-12-09T15:00:00+08:00", "digest": "y"})
             publish(db, stale)
             with sqlite3.connect(db) as conn:
-                merged = json.loads(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
+                merged = decode_payload_json(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
             self.assertEqual(merged["limit_up"], 5)
 
     def test_incomplete_dragon_flag_does_not_erase_complete_row(self):
@@ -154,7 +155,7 @@ class ReviewFactsTest(unittest.TestCase):
             publish(db, facts)
             # fixture 没有 raw_ref;真实库里补齐后 available=True + pointer 有值。
             with sqlite3.connect(db) as conn:
-                row = json.loads(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
+                row = decode_payload_json(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
                 row["dragon_detail_available"] = True
                 row["dragon_detail_pointer"] = "raw/dragon-1"
                 conn.execute("update vra_review_close set payload=? where kind='shortline_facts'", (json.dumps(row),))
@@ -164,7 +165,7 @@ class ReviewFactsTest(unittest.TestCase):
                                "limit_up": 6, "fetched_at": "2026-12-09T21:00:00+08:00", "digest": "x"})
             self.assertTrue(publish(db, incomplete)["written"])
             with sqlite3.connect(db) as conn:
-                merged = json.loads(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
+                merged = decode_payload_json(conn.execute("select payload from vra_review_close where kind='shortline_facts'").fetchone()[0])
             self.assertTrue(merged["dragon_detail_available"])
             self.assertEqual((merged["dragon_rows"], merged["dragon_stocks"]), (69, 59))
             self.assertEqual(merged["dragon_detail_pointer"], "raw/dragon-1")
@@ -175,7 +176,7 @@ class ReviewFactsTest(unittest.TestCase):
             tmp = Path(d); fixture(tmp); db = tmp / "market.sqlite"
             facts = build(tmp, "2026-12-09"); publish(db, facts)
             with sqlite3.connect(db) as conn:
-                old = json.loads(conn.execute("select payload from vra_review_close where trade_date='2026-12-09'").fetchone()[0])
+                old = decode_payload_json(conn.execute("select payload from vra_review_close where trade_date='2026-12-09'").fetchone()[0])
                 old["date"] = "2026-12-08"
                 conn.execute("update vra_review_close set payload=? where trade_date='2026-12-09'", (json.dumps(old),))
             with self.assertRaisesRegex(ValueError, "日期"):

@@ -1,6 +1,7 @@
 import path from "node:path";
 import { LegacyData, cached, change, chinaDay, dayParam, diff, div, mean, num, obj, pct, pitRows, readJson, sum, text, validDay } from "./db.ts";
 import { INDEX, INDEX_CODES, LABEL, MARKETS, REVIEW_REP, SCOPE, closeSupplements, connectData, flowArchive, fundamentals, key, largeNet, marketFlows, marketParam, marketScopes, returnPct, safeUrl, sqliteQuotes, totalNet, type FlowArchiveDay, type Quote } from "./market.ts";
+import { decodePayloadJson } from "./payload_codec.ts";
 import { stockNames } from "./stock_names.ts";
 import { calendarPreview } from "./calendar.ts";
 import { flowQuality, flowQualityNote, flowRetryPending } from "./flow_quality.ts";
@@ -287,7 +288,9 @@ function cachedHistoryFlows(d: LegacyData, day: string, market: keyof typeof SCO
     const row = d.all(`SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='history_flow_day'`, [day], "历史资金日事实")[0];
     if (!row) return null;
     const revision = num(d.all(`SELECT version FROM review_fact_revision WHERE trade_date=?`, [day], "历史资金修订号")[0]?.version) ?? 0;
-    const p = obj(JSON.parse(String(row.payload))) as Record<string, unknown>;
+    const decoded = decodePayloadJson(row.payload);
+    if (decoded === null) return null;
+    const p = obj(decoded) as Record<string, unknown>;
     if (num(p.schema) !== 1 || p.date !== day || num(p.revision) !== revision) return null;
     const m = obj(obj(p.markets)[market]);
     if (m.schema !== 1 || m.date !== day || m.market !== market) return null;
@@ -496,10 +499,10 @@ const factPayload = (d: LegacyData, window: string[], kind: string) => {
     const facts: {date:string;payload:Record<string,unknown>}[] = [];
     let malformed = false;
     for (const row of rows) {
-      try {
-        const date = String(row.trade_date), payload = obj(JSON.parse(String(row.payload)));
-        if (payload.date === date && payload.kind === kind) facts.push({date,payload}); else malformed = true;
-      } catch { malformed = true; }
+      const decoded = decodePayloadJson(row.payload);
+      if (decoded === null) { malformed = true; continue; }
+      const date = String(row.trade_date), payload = obj(decoded);
+      if (payload.date === date && payload.kind === kind) facts.push({date,payload}); else malformed = true;
     }
     parsed = {facts,malformed}; parsedFactRows.set(rows,parsed);
   }
@@ -510,18 +513,17 @@ const factPayload = (d: LegacyData, window: string[], kind: string) => {
 // earliest archived row or the historical date selected. Read only this metadata.
 const sourceWindow = (d: LegacyData, kind: string): [string, string] | null => {
   if (!d.all("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vra_review_close'", [], "收盘补充归档").length) return null;
-  const r = d.all(`SELECT json_extract(payload,'$.source_window[0]') AS first,
-    json_extract(payload,'$.source_window[1]') AS last FROM vra_review_close WHERE kind=?
-    AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.date')=trade_date AND json_extract(payload,'$.kind')=kind
-      AND json_type(payload,'$.source_window')='array'
-      AND json_array_length(payload,'$.source_window')=2
-      AND json_type(payload,'$.source_window[0]')='text' AND json_type(payload,'$.source_window[1]')='text'
-      AND date(json_extract(payload,'$.source_window[0]'))=json_extract(payload,'$.source_window[0]')
-      AND date(json_extract(payload,'$.source_window[1]'))=json_extract(payload,'$.source_window[1]')
-      AND json_extract(payload,'$.source_window[0]')<=json_extract(payload,'$.source_window[1]')
-      ELSE 0 END ORDER BY trade_date DESC LIMIT 1`, [kind], "归档来源窗口")[0];
-  const first = text(r?.first), last = text(r?.last);
-  return first && last && validDay(first) && validDay(last) && first <= last ? [first,last] : null;
+  const rows = d.all("SELECT trade_date,payload FROM vra_review_close WHERE kind=? ORDER BY trade_date DESC", [kind], "归档来源窗口");
+  for (const r of rows) {
+    const p = decodePayloadJson<Record<string, unknown>>(r.payload);
+    if (!p || typeof p !== "object" || Array.isArray(p)) continue;
+    if (p.date !== String(r.trade_date) || p.kind !== kind) continue;
+    const sw = p.source_window;
+    if (!Array.isArray(sw) || sw.length !== 2) continue;
+    const first = text(sw[0]), last = text(sw[1]);
+    if (first && last && validDay(first) && validDay(last) && first <= last) return [first, last];
+  }
+  return null;
 };
 
 const MARGIN_METRIC_KEYS = ["balance", "financing_balance", "securities_balance", "financing_buy", "financing_net_buy", "financing_float_pct"] as const;

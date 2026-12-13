@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from stock_market import margin_valuation as MV
+from stock_market.payload_codec import decode_payload_json
 
 
 def db_fixture(tmp: Path) -> Path:
@@ -78,7 +79,7 @@ def fact_payload(db: Path, day: str, kind: str) -> dict:
                            (day, kind)).fetchone()
     if not row:
         raise AssertionError(f"missing fact {day} {kind}")
-    return json.loads(row[0])
+    return decode_payload_json(row[0])
 
 
 def install_mocks(m: dict, margin_rows_: list[dict], valuation_rows_: list[dict], bond_rows: list[dict] | Exception,
@@ -131,7 +132,7 @@ class MarginValuationTest(unittest.TestCase):
                     "SELECT trade_date, group_concat(kind) FROM vra_review_close GROUP BY trade_date"))
                 self.assertNotIn("2026-12-06", kinds)
                 self.assertEqual(kinds["2026-12-07"], "index_valuation,margin_balance")
-                val = json.loads(conn.execute(
+                val = decode_payload_json(conn.execute(
                     "SELECT payload FROM vra_review_close WHERE trade_date='2026-12-08' AND kind='index_valuation'"
                 ).fetchone()[0])
             self.assertEqual(val["status"], "partial")
@@ -178,7 +179,7 @@ class MarginValuationTest(unittest.TestCase):
                 result = MV.backfill(db, "2026-12-07", "2026-12-08")
             self.assertEqual(result["margin"]["revisioned"], 1)
             with sqlite3.connect(db) as conn:
-                payload = json.loads(conn.execute(
+                payload = decode_payload_json(conn.execute(
                     "SELECT payload FROM vra_review_close WHERE trade_date='2026-12-07' AND kind='margin_balance'"
                 ).fetchone()[0])
             self.assertEqual(payload["revision"], 2)
@@ -213,7 +214,7 @@ class MarginValuationTest(unittest.TestCase):
             self.assertEqual(second["valuation"]["written"], 2)
             self.assertIn("treasury_10y", second["errors"])
             with sqlite3.connect(db) as conn:
-                payload = json.loads(conn.execute(
+                payload = decode_payload_json(conn.execute(
                     "SELECT payload FROM vra_review_close WHERE trade_date='2026-12-08' AND kind='index_valuation'"
                 ).fetchone()[0])
             self.assertEqual(payload["status"], "partial")

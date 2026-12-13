@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { deflateSync } from "node:zlib";
 import { test, type TestContext } from "node:test";
 import "../src/finance/register_tasks.ts";
 import { listViews, runView, runViewAction } from "../src/views.ts";
@@ -17,6 +18,7 @@ import { API_COOKIE } from "../src/brand.ts";
 import { assistantTools, ledgerInsertMany, repoRootFromHere, type ServiceContext } from "../src/service.ts";
 import { LegacyData, invalidateLegacyCache, closeIdleLegacyReaders, legacyPaths, type ProcessResult } from "../src/finance/legacy/db.ts";
 import { marketSyncAct, marketSyncStatus, triggerMarketSync } from "../src/finance/legacy/sync.ts";
+import { ZLIB_MAGIC, encodePayload } from "../src/finance/legacy/payload_codec.ts";
 import { applyPoolBuckets, dailyReview, publicHistory } from "../src/finance/legacy/review.ts";
 import { flowArchive, fundamentals, marketFlows, largeNet, key } from "../src/finance/legacy/market.ts";
 import { marketTrends } from "../src/finance/legacy/trends.ts";
@@ -1275,4 +1277,97 @@ test("marketSyncAct prune_preview and prune_apply enforce validation, lock exclu
   const savedPrefs = JSON.parse(fs.readFileSync(prefsFile, "utf8")) as { years: number; storage: string };
   assert.equal(savedPrefs.years, 3);
   assert.equal(savedPrefs.storage, "compact");
+});
+
+test("compressed vra_review_close ZLIB blobs decode transparently in dailyReview", async t => {
+  const { ctx, sqlite } = fixture(t, "unused");
+  const db = new DatabaseSync(sqlite);
+  db.exec(`
+    CREATE TABLE vra_review_close(trade_date TEXT, kind TEXT, payload TEXT, PRIMARY KEY(trade_date, kind)) WITHOUT ROWID;
+    INSERT INTO index_daily VALUES ('000001.SH', '2026-12-07');
+  `);
+  const marginObj = {
+    schema: 2,
+    kind: "margin_balance",
+    date: "2026-12-07",
+    balance: 18500.25,
+    financing_balance: 18400.15,
+    securities_balance: 100.1,
+    financing_buy: 1200.5,
+    financing_net_buy: 45.2,
+    financing_float_pct: 2.31,
+    source_window: ["2026-11-01", "2026-12-07"],
+    status: "complete",
+    padding: "压缩测试重复内容".repeat(40),
+  };
+  const encoded = encodePayload(marginObj);
+  assert.ok(Buffer.isBuffer(encoded), "expected payload to be ZLIB compressed");
+  db.prepare("INSERT INTO vra_review_close VALUES (?, ?, ?)").run("2026-12-07", "margin_balance", encoded);
+  db.close();
+
+  const rev = await dailyReview(ctx, { date: "2026-12-07", market: "ALL" });
+  const m = rev.margin_history as { balance?: number; source_window?: [string, string] | null } | undefined;
+  assert.ok(m);
+  assert.equal(m.balance, 18500.25);
+  assert.deepEqual(m.source_window, ["2026-11-01", "2026-12-07"]);
+});
+
+test("moneyFlow reads sector_daily_stats v2 dictionary and compressed top_flows_blob with drilldown parity", async t => {
+  const { ctx, sqlite } = fixture(t, "unused");
+  const db = new DatabaseSync(sqlite);
+  db.exec(`
+    INSERT INTO index_daily VALUES ('000001.SH', '2026-12-07');
+    CREATE TABLE market_money_flow_daily(trade_date,dimension,scope_id,net_minor,super_net_minor,large_net_minor);
+    INSERT INTO market_money_flow_daily VALUES ('2026-12-07','national','ALL_A',900,650,350);
+    CREATE TABLE stock_money_flow_daily(trade_date,symbol,scope_id,board,industry,net_minor,super_net_minor,large_net_minor,
+      super_amount_minor,large_amount_minor,small_amount_minor,retail_amount_minor,return_pct);
+    CREATE TABLE security_name_span(symbol TEXT NOT NULL, security_name TEXT NOT NULL, valid_from TEXT NOT NULL, valid_to TEXT,
+      source_provider TEXT NOT NULL, source_sha256 TEXT, PRIMARY KEY(symbol, valid_from)) WITHOUT ROWID;
+    INSERT INTO security_name_span VALUES ('sh600001','浦发银行','2026-12-01','2026-12-31','test',NULL);
+    INSERT INTO security_name_span VALUES ('sh600002','华夏银行','2026-12-01','2026-12-31','test',NULL);
+    CREATE TABLE sector_dict(
+      sector_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      dimension TEXT NOT NULL,
+      scope_id TEXT NOT NULL,
+      UNIQUE(dimension, scope_id)
+    );
+    INSERT INTO sector_dict(sector_id, dimension, scope_id) VALUES (1, 'board', 'SSE_MAIN_A'), (2, 'industry', '银行');
+    CREATE TABLE sector_daily_stats(
+      trade_date TEXT NOT NULL, market_scope_id INTEGER NOT NULL, sector_id INTEGER NOT NULL,
+      stock_count INTEGER NOT NULL, traded_count INTEGER NOT NULL, net_minor INTEGER, super_net_minor INTEGER,
+      large_net_minor INTEGER, amount_minor INTEGER, covered INTEGER, positive INTEGER, top3_minor INTEGER,
+      comparable INTEGER, up_count INTEGER, ew_return_pct REAL, top_flows_blob BLOB,
+      PRIMARY KEY(trade_date, market_scope_id, sector_id)
+    ) WITHOUT ROWID;
+    INSERT INTO sector_daily_stats VALUES ('2026-12-07', 0, 1, 2, 2, 900, 650, 350, 5700, 2, 1, 900, 2, 1, 1.5, NULL);
+  `);
+  const topFlowsBlob = Buffer.concat([
+    ZLIB_MAGIC,
+    deflateSync(Buffer.from(JSON.stringify([
+      [["sh600001", 9.0, 2.0, 30.0]],
+      [["sh600002", -3.0, -1.0, 15.0]],
+    ]), "utf8"), { level: 6 }),
+  ]);
+  assert.ok(Buffer.isBuffer(topFlowsBlob));
+  db.prepare(
+    "INSERT INTO sector_daily_stats VALUES ('2026-12-07', 0, 2, 2, 2, 900, 650, 350, 5700, 2, 1, 900, 2, 1, 1.5, ?)",
+  ).run(topFlowsBlob);
+  db.close();
+
+  const res = await moneyFlow(ctx, { date: "2026-12-07", market: "ALL", industry: "银行" });
+  assert.equal(res.latest_detail_date, "2026-12-07");
+  assert.equal(res.boards.length, 1);
+  assert.equal(res.boards[0]!.name, "沪市主板");
+  assert.equal(res.industries.length, 1);
+  assert.equal(res.industries[0]!.name, "银行");
+  assert.equal(res.industries[0]!.large_net, 10);
+  assert.equal(res.industries[0]!.total_net, 9);
+  assert.ok(res.drilldown);
+  assert.equal(res.drilldown.top_buy.length, 1);
+  assert.equal(res.drilldown.top_buy[0]!.symbol, "sh600001");
+  assert.equal(res.drilldown.top_buy[0]!.name, "浦发银行");
+  assert.equal(res.drilldown.top_buy[0]!.large_net, 9);
+  assert.equal(res.drilldown.top_sell.length, 1);
+  assert.equal(res.drilldown.top_sell[0]!.symbol, "sh600002");
+  assert.equal(res.drilldown.top_sell[0]!.name, "华夏银行");
 });

@@ -13,10 +13,14 @@ import argparse
 import json
 import math
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stock_market.payload_codec import decode_payload_json
 
 TOL = 1e-6
 
@@ -99,7 +103,7 @@ def db_facts(db_path: Path, day: str) -> dict[str, Any]:
             "SELECT kind,payload FROM vra_review_close WHERE trade_date=? AND kind IN ('margin_balance','index_valuation')",
             (day,),
         ).fetchall()
-    return {kind: json.loads(payload) for kind, payload in rows}
+    return {kind: decode_payload_json(payload) for kind, payload in rows}
 
 
 def compare(label: str, got: Any, want: Any, differences: list[dict[str, Any]]) -> None:

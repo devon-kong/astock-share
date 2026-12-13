@@ -8,6 +8,7 @@ import json
 import re
 import sqlite3
 
+from .payload_codec import decode_payload_json
 from .review_facts import build_close_package, publish
 from .sources import ROOT, get, atomic_bytes
 
@@ -76,7 +77,7 @@ def backfill(start,end,offline=False):
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
         days = [r[0] for r in db.execute("""SELECT day FROM calendar_day WHERE calendar_code='SSE'
             AND session IN ('full','half') AND day BETWEEN ? AND ? ORDER BY day""",(start,end))]
-        existing = {d:json.loads(p) for d,p in db.execute("SELECT trade_date,payload FROM vra_review_close WHERE kind='shortline_facts'")}
+        existing = {d:decode_payload_json(p) for d,p in db.execute("SELECT trade_date,payload FROM vra_review_close WHERE kind='shortline_facts'")}
     if not days:
         raise ValueError('无交易日历')
     missing = []

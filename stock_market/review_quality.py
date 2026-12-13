@@ -27,6 +27,7 @@ from warnings import catch_warnings, filterwarnings
 from zoneinfo import ZoneInfo
 
 from .objects import checked_path, lookup, relative
+from .payload_codec import MARKET_SCOPE_TO_ID, decode_payload_text
 from .sources import BOARDS, BSE_INDEX_PUBLISHED, BSE_START, CHANNELS, CONNECT_CUT, INDEXES, METRICS, join_scopes, pack, parse_bse_daily
 
 RULE_VERSION = "daily-review-v1"
@@ -645,7 +646,8 @@ class ReviewAudit:
         if stored is None:
             return None
         try:
-            return json_object(stored[0])
+            text = decode_payload_text(stored[0])
+            return json_object(text) if text is not None else {}
         except (ValueError, TypeError):
             return {}
 
@@ -1166,10 +1168,18 @@ class ReviewAudit:
         ).fetchone() is not None
         if not has_mkt:
             return False
-        has_sec = self.db.execute(
-            "SELECT 1 FROM sector_daily_stats WHERE trade_date=? AND market_scope IN (?,'ALL_A') LIMIT 1",
-            (day, scope),
-        ).fetchone() is not None
+        sec_cols = {str(r[1]) for r in self.db.execute("PRAGMA table_info(sector_daily_stats)").fetchall()}
+        if "sector_id" in sec_cols:
+            scope_id = MARKET_SCOPE_TO_ID.get(scope, 0)
+            has_sec = self.db.execute(
+                "SELECT 1 FROM sector_daily_stats WHERE trade_date=? AND market_scope_id IN (?, 0) LIMIT 1",
+                (day, scope_id),
+            ).fetchone() is not None
+        else:
+            has_sec = self.db.execute(
+                "SELECT 1 FROM sector_daily_stats WHERE trade_date=? AND market_scope IN (?,'ALL_A') LIMIT 1",
+                (day, scope),
+            ).fetchone() is not None
         if not has_sec:
             return False
         kinds = {

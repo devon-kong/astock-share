@@ -1,14 +1,25 @@
 import json
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from stock_market import free_public
 from stock_market.ondemand_stock_flow import BoundedFlowCache, fetch_stock_flow_ondemand
+from stock_market.payload_codec import (
+    ZLIB_MAGIC,
+    decode_payload_json,
+    decode_payload_text,
+    decode_top_flows,
+    encode_payload,
+    encode_top_flows,
+)
 from stock_market.storage_compact import (
+    _sector_stats_version,
     apply_retention_prune,
     build_sector_daily_stats,
+    compress_storage_tier3,
     ensure_compact_tables,
     lookup_names_on_day,
     main as storage_compact_main,
@@ -109,18 +120,21 @@ class StorageCompactTest(unittest.TestCase):
         self.assertEqual(res["days"], 1)
         self.assertGreater(res["rows"], 0)
 
-        # Verify ALL_A / industry / 银行
+        # Verify ALL_A / industry / 银行 (v2 dictionary + top_flows_blob)
+        self.assertEqual(_sector_stats_version(db), 2)
         row = db.execute(
-            "SELECT stock_count, traded_count, net_minor, super_net_minor, large_net_minor, amount_minor, "
-            "covered, positive, top3_minor, comparable, up_count, ew_return_pct, top_buy_json, top_sell_json "
-            "FROM sector_daily_stats WHERE trade_date=? AND market_scope='ALL_A' AND dimension='industry' AND scope_id='银行'",
+            "SELECT s.stock_count, s.traded_count, s.net_minor, s.super_net_minor, s.large_net_minor, s.amount_minor, "
+            "s.covered, s.positive, s.top3_minor, s.comparable, s.up_count, s.ew_return_pct, s.top_flows_blob "
+            "FROM sector_daily_stats s JOIN sector_dict d ON d.sector_id = s.sector_id "
+            "WHERE s.trade_date=? AND s.market_scope_id=0 AND d.dimension='industry' AND d.scope_id='银行'",
             (day,),
         ).fetchone()
         self.assertIsNotNone(row)
         self.assertEqual(row[:11], (4, 3, 900, 650, 350, 5700, 3, 2, 1300, 3, 2))
         self.assertAlmostEqual(row[11], (2.0 - 1.0 + 3.0) / 3.0, places=6)
-        top_buy = json.loads(row[12])
-        top_sell = json.loads(row[13])
+        self.assertIsInstance(row[12], bytes)
+        self.assertTrue(row[12].startswith(ZLIB_MAGIC))
+        top_buy, top_sell = decode_top_flows(row[12])
         self.assertEqual([x["symbol"] for x in top_buy], ["sh600001", "sz000001"])
         self.assertEqual([x["symbol"] for x in top_sell], ["sh600002"])
         db.close()
@@ -491,6 +505,167 @@ class StorageCompactTest(unittest.TestCase):
             self.assertNotIn("2024-12-20", remaining)
             self.assertIn("2024-12-23", remaining)
             check.close()
+
+    def test_payload_codec_roundtrip_and_cross_language_interop(self):
+        small = {"date": "2026-12-09", "ok": True}
+        enc_small = encode_payload(small)
+        self.assertIsInstance(enc_small, str)
+        self.assertEqual(decode_payload_json(enc_small), small)
+
+        large = {
+            "schema": 1,
+            "date": "2026-12-09",
+            "kind": "shortline_facts",
+            "note": "重复文本用于验证压缩效果" * 30,
+            "items": [{"symbol": f"sh60000{i}", "val": i * 1.25} for i in range(20)],
+        }
+        enc_large = encode_payload(large)
+        self.assertIsInstance(enc_large, bytes)
+        self.assertTrue(enc_large.startswith(ZLIB_MAGIC))
+        self.assertLess(len(enc_large), len(json.dumps(large, ensure_ascii=False).encode("utf-8")))
+        self.assertEqual(decode_payload_json(enc_large), large)
+        self.assertIsNone(decode_payload_text(None))
+        self.assertIsNone(decode_payload_json(None))
+
+        self.assertIsNone(encode_top_flows([], []))
+        self.assertEqual(decode_top_flows(None), ([], []))
+        buy = [{"symbol": "sh600001", "large_net": 123.45, "return_pct": 2.34567, "amount": 9876.5}]
+        sell = [{"symbol": "sz000002", "large_net": -88.0, "return_pct": -1.5, "amount": 4321.0}]
+        blob = encode_top_flows(buy, sell)
+        self.assertIsInstance(blob, bytes)
+        assert blob is not None
+        self.assertTrue(blob.startswith(ZLIB_MAGIC))
+        dec_buy, dec_sell = decode_top_flows(blob)
+        self.assertEqual(dec_buy[0]["symbol"], "sh600001")
+        self.assertAlmostEqual(dec_buy[0]["return_pct"], 2.3457, places=4)
+        self.assertEqual(dec_sell[0]["symbol"], "sz000002")
+
+        repo_root = Path(__file__).resolve().parents[1]
+        node_bin = repo_root / "runtime" / "node" / "bin" / "node"
+        node_exe = str(node_bin) if node_bin.is_file() else "node"
+        codec_ts = (repo_root / "orchestrator" / "src" / "finance" / "legacy" / "payload_codec.ts").as_uri()
+        js = (
+            f"import {{ decodePayloadJson, decodeTopFlows }} from {json.dumps(codec_ts)};"
+            "const payloadBuf = Buffer.from(process.env.PAYLOAD_HEX, 'hex');"
+            "const flowsBuf = Buffer.from(process.env.FLOWS_HEX, 'hex');"
+            "const payload = decodePayloadJson(new Uint8Array(payloadBuf));"
+            "const flows = decodeTopFlows(new Uint8Array(flowsBuf));"
+            "console.log(JSON.stringify({ payload, flows }));"
+        )
+        proc = subprocess.run(
+            [node_exe, "--input-type=module", "-e", js],
+            env={
+                "PATH": "/usr/bin:/bin:/opt/homebrew/bin",
+                "PAYLOAD_HEX": enc_large.hex(),
+                "FLOWS_HEX": blob.hex(),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["payload"], large)
+        self.assertEqual(out["flows"]["top_buy"], dec_buy)
+        self.assertEqual(out["flows"]["top_sell"], dec_sell)
+
+    def test_v1_to_v2_migration_parity_and_idempotency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "market.sqlite"
+            db = sqlite3.connect(str(db_path))
+            db.executescript("""
+                CREATE TABLE vra_review_close (
+                    trade_date TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (trade_date, kind)
+                ) WITHOUT ROWID;
+                CREATE TABLE sector_daily_stats (
+                    trade_date TEXT NOT NULL,
+                    market_scope TEXT NOT NULL,
+                    dimension TEXT NOT NULL,
+                    scope_id TEXT NOT NULL,
+                    stock_count INTEGER NOT NULL,
+                    traded_count INTEGER NOT NULL,
+                    net_minor INTEGER,
+                    super_net_minor INTEGER,
+                    large_net_minor INTEGER,
+                    amount_minor INTEGER,
+                    covered INTEGER,
+                    positive INTEGER,
+                    top3_minor INTEGER,
+                    comparable INTEGER,
+                    up_count INTEGER,
+                    ew_return_pct REAL,
+                    top_buy_json TEXT,
+                    top_sell_json TEXT,
+                    PRIMARY KEY (trade_date, market_scope, dimension, scope_id)
+                ) WITHOUT ROWID;
+            """)
+            small_payload = json.dumps({"date": "2026-12-08", "ok": 1})
+            large_payload = json.dumps({
+                "schema": 1,
+                "date": "2026-12-09",
+                "kind": "shortline_facts",
+                "details": [{"code": f"6000{i:02d}", "name": "示例股份", "ret": i * 0.5} for i in range(40)],
+            }, ensure_ascii=False, separators=(",", ":"))
+            db.execute("INSERT INTO vra_review_close VALUES ('2026-12-08', 'small', ?)", (small_payload,))
+            db.execute("INSERT INTO vra_review_close VALUES ('2026-12-09', 'shortline_facts', ?)", (large_payload,))
+
+            top_buy_v1 = [{"symbol": "sh600001", "large_net": 9.0, "return_pct": 2.0, "amount": 30.0}]
+            top_sell_v1 = [{"symbol": "sh600002", "large_net": -3.0, "return_pct": -1.0, "amount": 15.0}]
+            db.execute(
+                "INSERT INTO sector_daily_stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("2026-12-09", "ALL_A", "board", "SSE_MAIN_A", 10, 9, 500, 300, 200, 4000, 9, 6, 450, 9, 5, 1.2, None, None),
+            )
+            db.execute(
+                "INSERT INTO sector_daily_stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "2026-12-09", "ALL_A", "industry", "银行", 4, 3, 900, 650, 350, 5700, 3, 2, 1300, 3, 2, 1.3333,
+                    json.dumps(top_buy_v1, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(top_sell_v1, ensure_ascii=False, separators=(",", ":")),
+                ),
+            )
+            db.execute(
+                "INSERT INTO sector_daily_stats VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("2026-12-09", "SSE_A", "industry", "银行", 2, 2, 500, 400, 200, 3000, 2, 1, 900, 2, 1, 0.5, "[]", "[]"),
+            )
+            db.commit()
+
+            self.assertEqual(_sector_stats_version(db), 1)
+            res1 = compress_storage_tier3(db, vacuum=True)
+            self.assertEqual(res1["review_rows_scanned"], 1)
+            self.assertEqual(res1["review_rows_compressed"], 1)
+            self.assertGreater(res1["review_bytes_before"], res1["review_bytes_after"])
+            self.assertTrue(res1["sector_migrated"])
+            self.assertEqual(res1["sector_rows_migrated"], 3)
+            self.assertEqual(res1["sector_dict_entries"], 2)
+            self.assertTrue(res1["vacuumed"])
+            self.assertEqual(_sector_stats_version(db), 2)
+
+            t_small = db.execute("SELECT typeof(payload), payload FROM vra_review_close WHERE trade_date='2026-12-08'").fetchone()
+            t_large = db.execute("SELECT typeof(payload), payload FROM vra_review_close WHERE trade_date='2026-12-09'").fetchone()
+            self.assertEqual(t_small[0], "text")
+            self.assertEqual(decode_payload_text(t_small[1]), small_payload)
+            self.assertEqual(t_large[0], "blob")
+            self.assertTrue(t_large[1].startswith(ZLIB_MAGIC))
+            self.assertEqual(decode_payload_text(t_large[1]), large_payload)
+
+            ind_row = db.execute(
+                "SELECT s.stock_count, s.net_minor, s.top_flows_blob "
+                "FROM sector_daily_stats s JOIN sector_dict d ON d.sector_id = s.sector_id "
+                "WHERE s.trade_date='2026-12-09' AND s.market_scope_id=0 AND d.dimension='industry' AND d.scope_id='银行'"
+            ).fetchone()
+            self.assertEqual(ind_row[:2], (4, 900))
+            got_buy, got_sell = decode_top_flows(ind_row[2])
+            self.assertEqual(got_buy, top_buy_v1)
+            self.assertEqual(got_sell, top_sell_v1)
+
+            res2 = compress_storage_tier3(db, vacuum=False)
+            self.assertEqual(res2["review_rows_scanned"], 0)
+            self.assertEqual(res2["review_rows_compressed"], 0)
+            self.assertFalse(res2["sector_migrated"])
+            self.assertEqual(res2["sector_rows_migrated"], 0)
+            db.close()
 
 
 if __name__ == "__main__":

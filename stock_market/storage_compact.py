@@ -12,6 +12,13 @@ import sqlite3
 import sys
 from typing import Any
 
+from .payload_codec import (
+    MARKET_SCOPE_TO_ID,
+    decode_payload_text,
+    encode_payload,
+    encode_top_flows,
+)
+
 
 SECURITY_NAME_SPAN_DDL = """
 CREATE TABLE IF NOT EXISTS security_name_span (
@@ -27,12 +34,20 @@ CREATE INDEX IF NOT EXISTS idx_security_name_span_range
     ON security_name_span(valid_from, valid_to);
 """
 
+SECTOR_DICT_DDL = """
+CREATE TABLE IF NOT EXISTS sector_dict (
+    sector_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    dimension TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    UNIQUE (dimension, scope_id)
+);
+"""
+
 SECTOR_DAILY_STATS_DDL = """
 CREATE TABLE IF NOT EXISTS sector_daily_stats (
     trade_date TEXT NOT NULL,
-    market_scope TEXT NOT NULL,
-    dimension TEXT NOT NULL,
-    scope_id TEXT NOT NULL,
+    market_scope_id INTEGER NOT NULL,
+    sector_id INTEGER NOT NULL,
     stock_count INTEGER NOT NULL,
     traded_count INTEGER NOT NULL,
     net_minor INTEGER,
@@ -45,9 +60,8 @@ CREATE TABLE IF NOT EXISTS sector_daily_stats (
     comparable INTEGER,
     up_count INTEGER,
     ew_return_pct REAL,
-    top_buy_json TEXT,
-    top_sell_json TEXT,
-    PRIMARY KEY (trade_date, market_scope, dimension, scope_id)
+    top_flows_blob BLOB,
+    PRIMARY KEY (trade_date, market_scope_id, sector_id)
 ) WITHOUT ROWID;
 """
 
@@ -59,10 +73,156 @@ MARKET_SCOPES = (
 )
 
 
+def _sector_stats_version(db: sqlite3.Connection) -> int:
+    """Return 0 if sector_daily_stats absent, 1 for v1 (dimension text), 2 for v2 (sector_id)."""
+    if not _has_table(db, "sector_daily_stats"):
+        return 0
+    cols = {str(r[1]) for r in db.execute("PRAGMA table_info(sector_daily_stats)").fetchall()}
+    if "sector_id" in cols:
+        return 2
+    if "dimension" in cols:
+        return 1
+    return 0
+
+
+def _load_sector_dict(db: sqlite3.Connection) -> dict[tuple[str, str], int]:
+    rows = db.execute("SELECT dimension, scope_id, sector_id FROM sector_dict").fetchall()
+    return {(str(dim), str(sid)): int(sec_id) for dim, sid, sec_id in rows}
+
+
+def _get_or_create_sector_id(
+    db: sqlite3.Connection,
+    cache: dict[tuple[str, str], int],
+    dimension: str,
+    scope_id: str,
+) -> int:
+    key = (dimension, scope_id)
+    found = cache.get(key)
+    if found is not None:
+        return found
+    db.execute(
+        "INSERT OR IGNORE INTO sector_dict(dimension, scope_id) VALUES (?, ?)",
+        (dimension, scope_id),
+    )
+    row = db.execute(
+        "SELECT sector_id FROM sector_dict WHERE dimension=? AND scope_id=?",
+        (dimension, scope_id),
+    ).fetchone()
+    assert row is not None
+    sec_id = int(row[0])
+    cache[key] = sec_id
+    return sec_id
+
+
+def migrate_sector_daily_stats_v2(db: sqlite3.Connection) -> dict[str, Any]:
+    """Migrate sector_daily_stats from v1 (text keys + JSON strings) to v2 (dictionary + top_flows_blob)."""
+    db.executescript(SECTOR_DICT_DDL)
+    ver = _sector_stats_version(db)
+    if ver == 2:
+        dict_cnt = int(db.execute("SELECT COUNT(*) FROM sector_dict").fetchone()[0])
+        return {"migrated": False, "rows": 0, "dict_entries": dict_cnt}
+    if ver == 0:
+        db.executescript(SECTOR_DAILY_STATS_DDL)
+        return {"migrated": False, "rows": 0, "dict_entries": 0}
+
+    old_count = int(db.execute("SELECT COUNT(*) FROM sector_daily_stats").fetchone()[0])
+    with db:
+        db.execute("DROP TABLE IF EXISTS sector_daily_stats_v2")
+        db.execute(
+            """CREATE TABLE sector_daily_stats_v2 (
+                trade_date TEXT NOT NULL,
+                market_scope_id INTEGER NOT NULL,
+                sector_id INTEGER NOT NULL,
+                stock_count INTEGER NOT NULL,
+                traded_count INTEGER NOT NULL,
+                net_minor INTEGER,
+                super_net_minor INTEGER,
+                large_net_minor INTEGER,
+                amount_minor INTEGER,
+                covered INTEGER,
+                positive INTEGER,
+                top3_minor INTEGER,
+                comparable INTEGER,
+                up_count INTEGER,
+                ew_return_pct REAL,
+                top_flows_blob BLOB,
+                PRIMARY KEY (trade_date, market_scope_id, sector_id)
+            ) WITHOUT ROWID"""
+        )
+        dict_cache = _load_sector_dict(db)
+        for dim, sid in db.execute(
+            "SELECT DISTINCT dimension, scope_id FROM sector_daily_stats ORDER BY dimension, scope_id"
+        ).fetchall():
+            _get_or_create_sector_id(db, dict_cache, str(dim), str(sid))
+
+        batch: list[tuple[Any, ...]] = []
+        cursor = db.execute(
+            """SELECT trade_date, market_scope, dimension, scope_id,
+                      stock_count, traded_count, net_minor, super_net_minor, large_net_minor,
+                      amount_minor, covered, positive, top3_minor, comparable, up_count,
+                      ew_return_pct, top_buy_json, top_sell_json
+               FROM sector_daily_stats"""
+        )
+        for row in cursor:
+            (
+                trade_date, market_scope, dimension, scope_id,
+                stock_count, traded_count, net_minor, super_net_minor, large_net_minor,
+                amount_minor, covered, positive, top3_minor, comparable, up_count,
+                ew_return_pct, top_buy_json, top_sell_json,
+            ) = row
+            ms_id = MARKET_SCOPE_TO_ID[str(market_scope)]
+            sec_id = _get_or_create_sector_id(db, dict_cache, str(dimension), str(scope_id))
+            top_buy = json.loads(top_buy_json) if top_buy_json else None
+            top_sell = json.loads(top_sell_json) if top_sell_json else None
+            blob = encode_top_flows(top_buy, top_sell)
+            batch.append((
+                trade_date, ms_id, sec_id,
+                stock_count, traded_count, net_minor, super_net_minor, large_net_minor,
+                amount_minor, covered, positive, top3_minor, comparable, up_count,
+                ew_return_pct, blob,
+            ))
+            if len(batch) >= 2000:
+                db.executemany(
+                    """INSERT INTO sector_daily_stats_v2(
+                        trade_date, market_scope_id, sector_id,
+                        stock_count, traded_count, net_minor, super_net_minor, large_net_minor,
+                        amount_minor, covered, positive, top3_minor, comparable, up_count,
+                        ew_return_pct, top_flows_blob
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    batch,
+                )
+                batch.clear()
+        if batch:
+            db.executemany(
+                """INSERT INTO sector_daily_stats_v2(
+                    trade_date, market_scope_id, sector_id,
+                    stock_count, traded_count, net_minor, super_net_minor, large_net_minor,
+                    amount_minor, covered, positive, top3_minor, comparable, up_count,
+                    ew_return_pct, top_flows_blob
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                batch,
+            )
+
+        new_count = int(db.execute("SELECT COUNT(*) FROM sector_daily_stats_v2").fetchone()[0])
+        if new_count != old_count:
+            raise RuntimeError(
+                f"sector_daily_stats v1->v2 迁移行数不一致: v1={old_count}, v2={new_count}"
+            )
+        db.execute("DROP TABLE sector_daily_stats")
+        db.execute("ALTER TABLE sector_daily_stats_v2 RENAME TO sector_daily_stats")
+
+    return {"migrated": True, "rows": new_count, "dict_entries": len(dict_cache)}
+
+
 def ensure_compact_tables(db: sqlite3.Connection) -> None:
-    """Create security_name_span and sector_daily_stats if missing."""
+    """Create security_name_span, sector_dict, and v2 sector_daily_stats (auto-migrating v1 if present)."""
     db.executescript(SECURITY_NAME_SPAN_DDL)
-    db.executescript(SECTOR_DAILY_STATS_DDL)
+    db.executescript(SECTOR_DICT_DDL)
+    ver = _sector_stats_version(db)
+    if ver == 1:
+        migrate_sector_daily_stats_v2(db)
+    elif ver == 0:
+        db.executescript(SECTOR_DAILY_STATS_DDL)
 
 
 def _normalize_symbol(code: str, provider: str) -> str:
@@ -211,6 +371,7 @@ def build_sector_daily_stats(
     )
 
     with db:
+        sector_cache = _load_sector_dict(db)
         for day in target_days:
             if has_supp:
                 sql = (
@@ -289,8 +450,7 @@ def build_sector_daily_stats(
                     up_count = sum(1 for v in rets if v > 0)
                     ew_return_pct = (sum(rets) / comparable) if comparable > 0 else None
 
-                    top_buy_json: str | None = None
-                    top_sell_json: str | None = None
+                    top_flows_blob: bytes | None = None
                     if dimension == "industry":
                         # ORDER BY big DESC, symbol ASC
                         ordered = sorted(
@@ -318,24 +478,25 @@ def build_sector_daily_stats(
                             }
                             for sym, big, ret, amt in neg[:3]
                         ]
-                        top_buy_json = json.dumps(top_buy, ensure_ascii=False, separators=(",", ":"))
-                        top_sell_json = json.dumps(top_sell, ensure_ascii=False, separators=(",", ":"))
+                        top_flows_blob = encode_top_flows(top_buy, top_sell)
 
+                    sec_id = _get_or_create_sector_id(db, sector_cache, dimension, scope_id)
+                    ms_id = MARKET_SCOPE_TO_ID[market_scope]
                     out_rows.append((
-                        day, market_scope, dimension, scope_id,
+                        day, ms_id, sec_id,
                         stock_count, traded_count, net_minor, super_net_minor, large_net_minor,
                         amount_minor, covered, positive, top3_minor, comparable, up_count,
-                        ew_return_pct, top_buy_json, top_sell_json,
+                        ew_return_pct, top_flows_blob,
                     ))
 
             db.execute("DELETE FROM sector_daily_stats WHERE trade_date=?", (day,))
             db.executemany(
                 """INSERT INTO sector_daily_stats(
-                    trade_date, market_scope, dimension, scope_id,
+                    trade_date, market_scope_id, sector_id,
                     stock_count, traded_count, net_minor, super_net_minor, large_net_minor,
                     amount_minor, covered, positive, top3_minor, comparable, up_count,
-                    ew_return_pct, top_buy_json, top_sell_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    ew_return_pct, top_flows_blob
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 out_rows,
             )
             total_written += len(out_rows)
@@ -431,6 +592,91 @@ def prune_cold_stock_flow(
         "deleted_rows": deleted_rows,
         "vacuumed": vacuumed,
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def compress_storage_tier3(
+    db: sqlite3.Connection,
+    *,
+    prune_cold: bool = False,
+    keep_days: int = 5,
+    vacuum: bool = False,
+) -> dict[str, Any]:
+    """Run Storage Tier 3 compression idempotently on an open market.sqlite connection.
+
+    1. Compress plain-text `vra_review_close.payload` rows (>= 256 UTF-8 bytes) with ZLIB\\x01.
+    2. Migrate `sector_daily_stats` from v1 to v2 (dictionary + compressed `top_flows_blob`).
+    3. Optionally prune cold `stock_money_flow_daily` rows (`prune_cold=True`).
+    4. Optionally run `VACUUM` + `PRAGMA quick_check` + `PRAGMA foreign_key_check`.
+    """
+    review_rows_scanned = 0
+    review_rows_compressed = 0
+    review_bytes_before = 0
+    review_bytes_after = 0
+
+    if _has_table(db, "vra_review_close"):
+        candidates = db.execute(
+            """SELECT trade_date, kind, payload
+               FROM vra_review_close
+               WHERE typeof(payload) = 'text' AND length(CAST(payload AS BLOB)) >= 256"""
+        ).fetchall()
+        review_rows_scanned = len(candidates)
+        updates: list[tuple[bytes, str, str]] = []
+        for trade_date, kind, original in candidates:
+            orig_bytes = len(original.encode("utf-8"))
+            review_bytes_before += orig_bytes
+            encoded = encode_payload(original)
+            if isinstance(encoded, bytes):
+                if decode_payload_text(encoded) != original:
+                    raise RuntimeError(f"vra_review_close 压缩往返校验失败: {trade_date}/{kind}")
+                updates.append((encoded, str(trade_date), str(kind)))
+                review_bytes_after += len(encoded)
+                review_rows_compressed += 1
+            else:
+                review_bytes_after += orig_bytes
+        if updates:
+            with db:
+                db.executemany(
+                    "UPDATE vra_review_close SET payload=? WHERE trade_date=? AND kind=?",
+                    updates,
+                )
+
+    sector_migrated = False
+    sector_rows_migrated = 0
+    sector_dict_entries = 0
+    if _sector_stats_version(db) == 1:
+        sec_res = migrate_sector_daily_stats_v2(db)
+        sector_migrated = bool(sec_res["migrated"])
+        sector_rows_migrated = int(sec_res["rows"])
+        sector_dict_entries = int(sec_res["dict_entries"])
+    elif _has_table(db, "sector_dict"):
+        sector_dict_entries = int(db.execute("SELECT COUNT(*) FROM sector_dict").fetchone()[0])
+
+    prune_result: dict[str, Any] | None = None
+    if prune_cold:
+        prune_result = prune_cold_stock_flow(db, keep_days=keep_days, vacuum=False)
+
+    vacuumed = False
+    if vacuum:
+        db.execute("VACUUM")
+        vacuumed = True
+        qc = db.execute("PRAGMA quick_check").fetchall()
+        if qc != [("ok",)]:
+            raise RuntimeError(f"PRAGMA quick_check 失败: {qc!r}")
+        fkc = db.execute("PRAGMA foreign_key_check").fetchall()
+        if fkc:
+            raise RuntimeError(f"PRAGMA foreign_key_check 发现外键异常: {fkc[:5]!r}")
+
+    return {
+        "review_rows_scanned": review_rows_scanned,
+        "review_rows_compressed": review_rows_compressed,
+        "review_bytes_before": review_bytes_before,
+        "review_bytes_after": review_bytes_after,
+        "sector_migrated": sector_migrated,
+        "sector_rows_migrated": sector_rows_migrated,
+        "sector_dict_entries": sector_dict_entries,
+        "prune_result": prune_result,
+        "vacuumed": vacuumed,
     }
 
 
@@ -986,6 +1232,12 @@ def main(argv: list[str] | None = None) -> int:
     p_prune.add_argument("--no-vacuum", action="store_true", help="Skip VACUUM on apply")
     p_prune.add_argument("--db", type=Path, default=None, help="Path to market.sqlite")
 
+    p_t3 = sub.add_parser("tier3-migrate", help="Compress vra_review_close payloads and migrate sector_daily_stats to v2")
+    p_t3.add_argument("--db", type=Path, default=None, help="Path to market.sqlite")
+    p_t3.add_argument("--prune-cold", action="store_true", help="Also prune cold stock_money_flow_daily rows")
+    p_t3.add_argument("--keep-days", type=int, default=5, help="Hot trading days to keep when --prune-cold is set")
+    p_t3.add_argument("--vacuum", action="store_true", help="Run VACUUM and integrity checks after migration")
+
     args = parser.parse_args(argv)
     if args.command == "prune":
         db_path = args.db
@@ -1007,6 +1259,30 @@ def main(argv: list[str] | None = None) -> int:
                 cold_stock_only=bool(args.cold_stock_only),
                 keep_hot_days=args.keep_hot_days,
             )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.command == "tier3-migrate":
+        db_path = args.db
+        if db_path is None:
+            from .sources import ROOT
+            db_path = ROOT / "data" / "market.sqlite"
+        db_file = Path(db_path).resolve()
+        if not db_file.is_file():
+            raise FileNotFoundError(f"数据库不存在: {db_file}")
+        before_bytes = db_file.stat().st_size
+        with closing(sqlite3.connect(str(db_file))) as db:
+            db.execute("PRAGMA busy_timeout = 5000")
+            db.execute("PRAGMA foreign_keys = ON")
+            res = compress_storage_tier3(
+                db,
+                prune_cold=bool(args.prune_cold),
+                keep_days=args.keep_days,
+                vacuum=bool(args.vacuum),
+            )
+        after_bytes = db_file.stat().st_size
+        res["before_bytes"] = before_bytes
+        res["after_bytes"] = after_bytes
+        res["saved_bytes"] = max(0, before_bytes - after_bytes)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     return 2

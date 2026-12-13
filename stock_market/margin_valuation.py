@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 from stock_market.objects import atomic_bytes
+from stock_market.payload_codec import decode_payload_json, encode_payload
 
 PROJECT = Path(__file__).resolve().parents[1]
 DATA_SCRIPTS = PROJECT / ".agents/skills/data-access/scripts"
@@ -472,7 +473,7 @@ def _perf_missing_days(db: sqlite3.Connection, start: str, end: str) -> list[str
         "AND c.day BETWEEN ? AND ? ORDER BY c.day",
         (VALUATION_KIND, start, end),
     ):
-        p = json.loads(raw) if raw else {}
+        p = (decode_payload_json(raw) or {}) if raw else {}
         if _as_float(p.get("pe_total")) is not None:
             continue
         if _as_float(p.get("pe_perf_ttm")) is not None:
@@ -545,7 +546,7 @@ def backfill_csindex_perf(
                     "SELECT payload FROM vra_review_close WHERE trade_date=? AND kind=?",
                     (day, VALUATION_KIND),
                 ).fetchone()
-                old = json.loads(existing_row[0]) if existing_row else None
+                old = decode_payload_json(existing_row[0]) if existing_row else None
                 # Double-check inside transaction: never touch a day that already has pe_total or pe_perf_ttm
                 if old and (_as_float(old.get("pe_total")) is not None or _as_float(old.get("pe_perf_ttm")) is not None):
                     identical += 1
@@ -617,7 +618,7 @@ def backfill_csindex_perf(
                 db.execute(
                     "INSERT INTO vra_review_close VALUES (?,?,?) "
                     "ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload",
-                    (day, VALUATION_KIND, body),
+                    (day, VALUATION_KIND, encode_payload(body)),
                 )
                 written += 1
             db.execute("COMMIT")
@@ -806,7 +807,7 @@ def write_fact(
         old: dict[str, Any] | None = None
         if old_row:
             try:
-                old = json.loads(old_row[0])
+                old = decode_payload_json(old_row[0])
             except (TypeError, ValueError) as exc:
                 raise FactError(f"{day} {kind} 已有事实不是 JSON,拒绝覆盖") from exc
             if not isinstance(old, dict) or old.get("date") != day or old.get("kind") != kind:
@@ -1086,7 +1087,7 @@ def write_fact(
         db.execute(
             "INSERT INTO vra_review_close VALUES (?,?,?) "
             "ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload",
-            (day, kind, body),
+            (day, kind, encode_payload(body)),
         )
         db.execute("COMMIT")
         reason = "created" if old is None else ("retained" if retained and not value_changes else
@@ -1221,7 +1222,7 @@ def _missing_days(db: sqlite3.Connection, kind: str, start: str, end: str,
         "AND c.day BETWEEN ? AND ? ORDER BY c.day",
         (kind, start, end),
     ):
-        p = json.loads(raw) if raw else {}
+        p = (decode_payload_json(raw) or {}) if raw else {}
         if any(_as_float(p.get(key)) is None
                or ((p.get("metric_states") or {}).get(key, "observed") != "observed")
                or (key == "treasury_10y_percent" and p.get("treasury_10y_date") != day)
@@ -1558,7 +1559,7 @@ def inspect(db_path: Path, day: str) -> dict[str, Any]:
             row = db.execute(
                 "SELECT payload FROM vra_review_close WHERE trade_date=? AND kind=?", (day, kind)
             ).fetchone()
-            out["facts"][kind] = json.loads(row[0]) if row else None
+            out["facts"][kind] = decode_payload_json(row[0]) if row else None
         return out
     finally:
         db.close()

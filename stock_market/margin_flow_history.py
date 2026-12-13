@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .margin_valuation import HISTORY_START, MARGIN_KIND, _as_day
 from .objects import managed, write_capture
+from .payload_codec import decode_payload_json
 from .pipeline import open_market_writer, snapshot
 from .sources import Snapshot
 
@@ -193,7 +194,7 @@ def replay(db_path, manifest, start, end):
             }
         for day, payload in db.execute("SELECT trade_date,payload FROM vra_review_close WHERE kind=? "
                                        "AND trade_date BETWEEN ? AND ?", (MARGIN_KIND, start, end)):
-            p = json.loads(payload)
+            p = decode_payload_json(payload)
             venues = [key for key in VENUES if day in expected[key]]
             for i, key in ((0, "financing_buy"), (2, "financing_net_buy")):
                 amounts = [coverage[venue].get(day, (None, None, None))[i] for venue in venues]

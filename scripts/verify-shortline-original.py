@@ -19,8 +19,12 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stock_market.payload_codec import decode_payload_json
 
 
 def classify(payload: dict[str, Any]) -> str | None:
@@ -88,7 +92,7 @@ def main() -> int:
         row = conn.execute(
             "SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'", (a.date,)
         ).fetchone()
-    facts = json.loads(row[0]) if row else None
+    facts = decode_payload_json(row[0]) if row else None
     http = json.loads(a.http.read_text()).get("shortline_history") or {}
     db_values = None if facts is None else {
         "limit_up": facts.get("limit_up"), "limit_down": facts.get("limit_down"),

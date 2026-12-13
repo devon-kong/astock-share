@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stock_market import margin_valuation as mv
+from stock_market.payload_codec import decode_payload_json
 
 
 def calendar(db, start, end):
@@ -66,7 +67,7 @@ def audit(db, db_path, days, as_of, *, extra_originals=None):
         for day in days:
             raw = grouped.get(day)
             try:
-                obj = json.loads(raw) if raw else {}
+                obj = decode_payload_json(raw) if raw else {}
             except (TypeError, ValueError):
                 obj = None
             invalid = raw is not None and (

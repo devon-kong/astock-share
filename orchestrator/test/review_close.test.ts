@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { readCloseIndustry, readReviewClose, saveReviewClose, waitForCloseFacts } from "../src/finance/review_snapshot.ts";
+import { decodePayloadJson } from "../src/finance/legacy/payload_codec.ts";
 import type { PageResult, ServiceContext } from "../src/service.ts";
 
 test("收盘数据包按上海交易日复用，隔日、盘中和整块丢失的刷新不污染原快照", t => {
@@ -69,15 +70,15 @@ test("收盘保存入口把两个交易日压缩成事实，旧包/不完整包�
   saveReviewClose(ctx, page("2026-12-10"), at("2026-12-10T15:40:01"));
   await waitForCloseFacts();
   const db2 = new DatabaseSync(path.join(marketRoot, "data", "market.sqlite"));
-  const rows = db2.prepare("SELECT trade_date,payload FROM vra_review_close WHERE kind='shortline_facts' ORDER BY trade_date").all() as { trade_date: string; payload: string }[];
+  const rows = db2.prepare("SELECT trade_date,payload FROM vra_review_close WHERE kind='shortline_facts' ORDER BY trade_date").all() as { trade_date: string; payload: unknown }[];
   db2.close();
   assert.deepEqual(rows.map(r => r.trade_date), ["2026-12-09", "2026-12-10"]);
-  const first = JSON.parse(rows[0]!.payload);
+  const first = decodePayloadJson<Record<string, unknown>>(rows[0]!.payload)!;
   assert.equal(first.dragon_rows, 69);
   assert.equal(first.dragon_stocks, 59);
   assert.equal(first.limit_up, 53);
   assert.equal(first.money_effect_avg_ret, 0.8);
-  assert.equal(JSON.parse(rows[1]!.payload).limit_up, 53);
+  assert.equal(decodePayloadJson<Record<string, unknown>>(rows[1]!.payload)!.limit_up, 53);
   const db3 = new DatabaseSync(path.join(marketRoot, "data", "market.sqlite"));
   const flowRows = db3.prepare("SELECT trade_date FROM vra_review_close WHERE kind='flow_day' ORDER BY trade_date").all() as { trade_date: string }[];
   db3.close();
@@ -91,7 +92,7 @@ test("收盘保存入口把两个交易日压缩成事实，旧包/不完整包�
   saveReviewClose(ctx,mixed,at(day+"T15:40:00"));
   await waitForCloseFacts();
   const db4 = new DatabaseSync(path.join(marketRoot,"data","market.sqlite"));
-  const independent = JSON.parse(String(db4.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day)?.payload));
+  const independent = decodePayloadJson<Record<string, unknown>>(db4.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day)?.payload)!;
   db4.close();
   assert.equal(independent.limit_up,null);
   assert.equal(independent.dragon_rows,0);
@@ -237,9 +238,9 @@ test("同日已有任务在途时新包入持久队列，完成后处理最新�
   await waitForCloseFacts();
   assert.equal(fs.existsSync(path.join(dataRoot, "shortline", "facts-pending", `${day}.json`)), false);
   const db2 = new DatabaseSync(dbPath);
-  const row = db2.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day) as { payload?: string } | undefined;
+  const row = db2.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day) as { payload?: unknown } | undefined;
   db2.close();
-  assert.equal(JSON.parse(row!.payload!).limit_up, 2);
+  assert.equal(decodePayloadJson<Record<string, unknown>>(row!.payload!)!.limit_up, 2);
 });
 
 test("较晚同日龙虎榜须与原件及归档计数相符，早期收盘包保持不变", async t => {

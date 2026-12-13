@@ -13,7 +13,7 @@ PUBLIC_TABLES = frozenset('source_snapshot calendar_day market_scope market_dail
                           'market_money_flow_daily margin_flow_daily event_calendar_revision event_calendar_check '
                           'event_calendar_meta event_calendar_entry vra_review_close vra_stock_flow '
                           'sina_flow_observation sina_flow_check sina_flow_session sina_flow_quality '
-                          'free_flow_coverage free_pool_summary security_name_span sector_daily_stats'.split())
+                          'free_flow_coverage free_pool_summary security_name_span sector_dict sector_daily_stats'.split())
 
 
 def require_public_archive(db):

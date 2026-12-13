@@ -6,6 +6,7 @@ import { atomicWrite } from "../fsutil.ts";
 import { pageQuery, ServiceError, type PageResult, type ServiceContext } from "../service.ts";
 import { localClock } from "../notify.ts";
 import { legacyPaths } from "./legacy/db.ts";
+import { decodePayloadJson } from "./legacy/payload_codec.ts";
 
 const file = (ctx: ServiceContext) => path.join(ctx.dataRoot, "shortline", "review-close.json");
 type Snapshot = { version: 1; day: string; saved_at: string; page: PageResult };
@@ -228,10 +229,12 @@ export function withLateDragon(ctx: ServiceContext, saved: Snapshot, now = new D
         || env.script !== "em_daily_dragon_tiger" || !Array.isArray(env.evidence)
         || env.evidence.some((e: {period: string}) => e.period !== day)) return page;
     const db = new DatabaseSync(p.sqlite,{readOnly:true});
-    let fact;
+    let fact: Record<string, unknown> | null = null;
     try {
-      fact = JSON.parse(String(db.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day)?.payload));
+      const row = db.prepare("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='shortline_facts'").get(day) as { payload?: unknown } | undefined;
+      fact = decodePayloadJson<Record<string, unknown>>(row?.payload);
     } finally { db.close(); }
+    if (!fact) return page;
     const ref = fact.dragon_detail_pointer;
     if (!fact.dragon_detail_available || fact.date !== day || typeof ref !== "string"
         || !ref.startsWith("raw/shortline-sync/"+day+"/raw/") || !/^[a-zA-Z0-9_.-]+\.json$/.test(path.basename(ref))) return page;

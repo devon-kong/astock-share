@@ -15,6 +15,7 @@ from typing import Any
 import duckdb
 
 from .free_pools_dabanke import parse_close
+from .payload_codec import decode_payload_json
 from .sources import read_archive
 
 
@@ -124,11 +125,12 @@ def copy_formal_baseline(source_path: Path, db: sqlite3.Connection) -> None:
     cols = ", ".join(f"{field} INTEGER" for field in FORMAL_FIELDS)
     db.execute(f"CREATE TABLE eastmoney_baseline (day TEXT PRIMARY KEY, {cols})")
     with closing(sqlite3.connect(f"{source_path.resolve().as_uri()}?mode=ro", uri=True)) as source:
-        for day, payload in source.execute("""
-            SELECT trade_date, payload FROM vra_review_close WHERE kind = 'shortline_facts'
-            AND json_extract(payload, '$.limit_up') IS NOT NULL
-        """):
-            fact = json.loads(payload)
+        for day, payload in source.execute(
+            "SELECT trade_date, payload FROM vra_review_close WHERE kind = 'shortline_facts'"
+        ):
+            fact = decode_payload_json(payload)
+            if not isinstance(fact, dict) or fact.get("limit_up") is None:
+                continue
             row = (day, *(fact.get(k) for k in FORMAL_FIELDS))
             params = ", ".join("?" for _ in row)
             db.execute(f"INSERT INTO eastmoney_baseline VALUES ({params})", row)

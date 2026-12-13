@@ -20,6 +20,8 @@ from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
+from .payload_codec import decode_payload_json, decode_payload_text, encode_payload
+
 KIND = "shortline_facts"
 ENDPOINTS = {
     "daily": "cn_shortline_daily",
@@ -418,7 +420,7 @@ def sync_recent(db_path: Path, through: str, *, fetch=_capture_endpoint, limit: 
     with sqlite3.connect(db_path) as db:
         sessions = [r[0] for r in db.execute("SELECT day FROM calendar_day WHERE calendar_code='SSE' AND session IN ('full','half') AND day BETWEEN ? AND ? ORDER BY day", (floor, through))]
         exists = db.execute("SELECT 1 FROM sqlite_schema WHERE name='vra_review_close'").fetchone()
-        existing = {d: json.loads(p) for d, p in db.execute("SELECT trade_date,payload FROM vra_review_close WHERE kind=? AND trade_date BETWEEN ? AND ?", (KIND, floor, through))} if exists else {}
+        existing = {d: decode_payload_json(p) for d, p in db.execute("SELECT trade_date,payload FROM vra_review_close WHERE kind=? AND trade_date BETWEEN ? AND ?", (KIND, floor, through))} if exists else {}
     work = db_path.parent / "raw" / "shortline-sync"
     attempts_file = work / "attempts.json"
     try:
@@ -714,10 +716,10 @@ def publish_history_flow_day(db_path: Path, day: str) -> dict[str, Any]:
             if int(now_rev[0] if now_rev else 0) != expected or int(now_count[0] if now_count else 0) != expected_count:
                 db.execute("ROLLBACK"); last = "revision changed"; continue
             old = db.execute("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='history_flow_day'", (day,)).fetchone()
-            if old and old[0] == body:
+            if old and decode_payload_text(old[0]) == body:
                 db.execute("COMMIT"); return {"date": day, "written": False, "reason": "identical"}
             db.execute("INSERT INTO vra_review_close VALUES (?,?,?) ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload",
-                       (day, "history_flow_day", body))
+                       (day, "history_flow_day", encode_payload(body)))
             db.execute("COMMIT")
             return {"date": day, "written": True, "bytes": len(body), "digest": sha256(body.encode()).hexdigest()}
         except Exception:
@@ -755,18 +757,19 @@ def publish_flow_day(db_path: Path, day: str) -> dict[str, Any]:
                 last_reason = "revision changed"
                 continue
             old = db.execute("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind='flow_day'", (day,)).fetchone()
+            old_text = decode_payload_text(old[0]) if old else None
             # Legacy file timestamps change on unrelated commits. The per-day
             # revision and signature above guard the content being published.
-            if old and old[0] != body and '"db_stat":' in old[0]:
-                previous = json.loads(old[0])
+            if old_text is not None and old_text != body and '"db_stat":' in old_text:
+                previous = json.loads(old_text)
                 previous.pop("db_stat", None)
                 if previous == payload:
                     db.execute("COMMIT")
                     return {"date": day, "written": False, "reason": "identical"}
-            if old and old[0] == body:
+            if old_text is not None and old_text == body:
                 db.execute("COMMIT"); return {"date": day, "written": False, "reason": "identical"}
             db.execute("INSERT INTO vra_review_close VALUES (?,?,?) ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload",
-                       (day, "flow_day", body))
+                       (day, "flow_day", encode_payload(body)))
             db.execute("COMMIT")
             return {"date": day, "written": True, "bytes": len(body), "digest": sha256(body.encode()).hexdigest()}
         except Exception:
@@ -843,8 +846,9 @@ def publish(db_path: Path, facts: dict[str, Any], *, content_only: bool = False,
         old_row = db.execute("SELECT payload FROM vra_review_close WHERE trade_date=? AND kind=?",
                              (facts["date"], KIND)).fetchone()
         old = None
-        if old_row:
-            old = json.loads(old_row[0])
+        old_text = decode_payload_text(old_row[0]) if old_row else None
+        if old_text is not None:
+            old = json.loads(old_text)
             if not isinstance(old, dict):
                 raise ValueError("已有压缩事实格式无效，拒绝覆盖")
         if old is not None and old.get("date") != facts["date"]:
@@ -856,11 +860,11 @@ def publish(db_path: Path, facts: dict[str, Any], *, content_only: bool = False,
                 db.execute("COMMIT")
                 return {"date": facts["date"], "written": False, "reason": "identical-content"}
         body = json.dumps(merged, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-        if old is not None and old_row[0] == body:
+        if old is not None and old_text == body:
             db.execute("COMMIT")
             return {"date": facts["date"], "written": False, "reason": "identical"}
         db.execute("INSERT INTO vra_review_close VALUES (?,?,?) ON CONFLICT(trade_date,kind) DO UPDATE SET payload=excluded.payload",
-                   (facts["date"], KIND, body))
+                   (facts["date"], KIND, encode_payload(body)))
         db.execute("COMMIT")
         return {"date": facts["date"], "written": True, "bytes": len(body), "digest": merged["digest"],
                 "preserved": bool(old and any(old.get(k) is not None and merged.get(k) == old.get(k) for k in old if k not in ("digest", "sources")))}

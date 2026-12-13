@@ -22,6 +22,7 @@ from typing import Any, Callable
 from . import bootstrap, margin_valuation
 from .free_public import backfill_pool_summary_fields, ensure_free_pool_summary_schema
 from .objects import atomic_bytes
+from .payload_codec import decode_payload_json
 from .pipeline import calendar_dates, connect_db, preceding_session, save_market_results, seed, snapshot
 from .sources import (
     BSE_BACKFILL_PROVIDER, BSE_INDEX_PUBLISHED, BSE_INDEX_START, BSE_START, CHANNELS,
@@ -212,7 +213,7 @@ def compute_missing_sessions(
             (start, end),
         ):
             try:
-                p = json.loads(raw)
+                p = decode_payload_json(raw) or {}
                 if p.get("balance") is not None:
                     mb_complete.add(str(day))
             except Exception:
@@ -228,7 +229,7 @@ def compute_missing_sessions(
             (start, end),
         ):
             try:
-                p = json.loads(raw)
+                p = decode_payload_json(raw) or {}
                 has_pe = p.get("pe_total") is not None or p.get("pe_perf_ttm") is not None
                 has_y10 = p.get("treasury_10y_percent") is not None
                 if has_pe and has_y10:
@@ -463,7 +464,7 @@ def _days_missing_treasury(db_path: Path, candidate_days: list[str]) -> list[str
             (candidate_days[0], candidate_days[-1]),
         ):
             try:
-                p = json.loads(raw)
+                p = decode_payload_json(raw) or {}
                 if p.get("treasury_10y_percent") is not None:
                     have_bond.add(str(day))
             except Exception:

@@ -18,6 +18,7 @@ from stock_market.daily_breadth import (API, DIRECTORY as BREADTH_DIRECTORY, SCO
 from stock_market.daily_structure import style_returns
 from stock_market.money_flow import BUCKETS, board_for, cents, close_amounts, industries
 from stock_market.national_breadth_source import full_day_suspensions
+from stock_market.payload_codec import encode_payload
 from stock_market.pipeline import open_market_writer
 from stock_market.sources import ROOT, atomic_bytes, get
 
@@ -36,7 +37,7 @@ def publish(db, day, kind, payload):
                    'PRIMARY KEY(trade_date,kind)) WITHOUT ROWID')
         db.execute('INSERT INTO vra_review_close VALUES (?,?,?) ON CONFLICT (trade_date,kind) DO UPDATE SET '
                    'payload=excluded.payload WHERE vra_review_close.payload IS NOT excluded.payload',
-                   (day, kind, json.dumps(payload)))
+                   (day, kind, encode_payload(json.dumps(payload))))
 
 
 def report(name, params, provider):

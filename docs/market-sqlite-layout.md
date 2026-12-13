@@ -56,3 +56,9 @@ python scripts/migrate-market.py "$work/replay" --destination "$work/copied"
 ## 候选安全性与人工切换
 
 停止源库写入后才取快照；Online Backup 纳入已提交 WAL，不能裸拷活跃 WAL 主文件。工具只读源，临时目录内检查市场表范围、DDL、rowid、完整性及外键，拒绝源提交变化或目标/sidecar 已存在，最后硬链接原子创建新文件；父目录须已存在且支持硬链接。只读 WAL 连接可能建立空 sidecar，`data_version` 不是锁。独立逐表校验仍应在生成后运行。试验不授权人工切换：若将来另行批准，先停读写，保护旧主文件配套的 sidecar 和原始证据，不把旧 `-wal`/`-shm` 配新主文件；有新写入后的回退须先保全两份，再确定前向重放和对账范围。
+
+## Tier 3 透明压缩（`vra_review_close` + `sector_daily_stats` v2）
+
+- **共享编解码器**：`stock_market/payload_codec.py` 与 `orchestrator/src/finance/legacy/payload_codec.ts` 使用统一的 `ZLIB\x01`（5 字节魔数）+ zlib level 6 格式。UTF-8 长度 `>= 256` 字节且压缩后更小的 `vra_review_close.payload` 以 SQLite `BLOB` 透明存储，短载荷与历史纯文本行继续兼容读取；表 DDL 保持不变。
+- **`sector_daily_stats` v2**：新增字典表 `sector_dict(sector_id, dimension, scope_id)`，将 `market_scope` 编码为整数 `market_scope_id`（`ALL_A=0, SSE_A=1, SZSE_A=2, BSE_TOTAL=3`），并将行业大单买卖前 3 只合并压缩为 `top_flows_blob`（仅在下钻行业时按需解压）。`money_flow.ts` 与 `review_quality.py` 自动识别 v1/v2 双读。
+- **幂等迁移入口**：`python -m stock_market.storage_compact tier3-migrate --db <path> [--prune-cold] [--keep-days 5] [--vacuum]`（或 `node scripts/market.mts compact-storage ...`）对存量库执行往返校验压缩与 v1→v2 原子迁移。
