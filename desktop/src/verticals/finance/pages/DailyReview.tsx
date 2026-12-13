@@ -1,4 +1,4 @@
-import { useMarketSync } from "@/hooks/useMarketSync";
+import { formatStorageBytes, useMarketSync } from "@/hooks/useMarketSync";
 import { TradingDatePicker, shanghaiDay, validPickerDate } from "@/components/ui/TradingDatePicker";
 import { useState, useEffect, useRef, useMemo, useCallback, type ReactNode } from "react";
 import { backend, type PageBlock, type PageResult } from "@/lib/backend";
@@ -249,14 +249,23 @@ export function DailyReview({ initialLegacy = null }: { initialLegacy?: DailyRev
 
   const [syncYears, setSyncYears] = useState<number>(1);
   const [syncStorage, setSyncStorage] = useState<"compact" | "full">("compact");
-  const syncPrefsLoaded = useRef(false);
+  const [pruneTarget, setPruneTarget] = useState<string>("5");
+  const lastPrefsKey = useRef<string>("");
   useEffect(() => {
-    if (!syncPrefsLoaded.current && syncStatus?.prefs) {
-      setSyncYears(syncStatus.prefs.years);
-      setSyncStorage(syncStatus.prefs.storage);
-      syncPrefsLoaded.current = true;
+    if (syncStatus?.prefs) {
+      const key = `${syncStatus.prefs.years}:${syncStatus.prefs.storage}`;
+      if (key !== lastPrefsKey.current) {
+        setSyncYears(syncStatus.prefs.years);
+        setSyncStorage(syncStatus.prefs.storage);
+        lastPrefsKey.current = key;
+      }
     }
   }, [syncStatus?.prefs]);
+  const pruneOptions = useMemo(() => (
+    pruneTarget === "cold_stock_only"
+      ? { coldStockOnly: true as const }
+      : { keepYears: Number(pruneTarget) }
+  ), [pruneTarget]);
   const legacyDay = legacy?.meta.resolved_date;
   const bseClosed = market === "BSE" && Boolean(legacyDay) && legacyDay! < "2021-11-15";
   const sh = legacy?.shortline_history;
@@ -683,7 +692,7 @@ export function DailyReview({ initialLegacy = null }: { initialLegacy?: DailyRev
           <RefreshCw className={cn("h-3.5 w-3.5", ((!isHistorical && !dataReady) || legacyLoading) && "animate-spin")} /> 刷新
         </button>
 
-        {/* 历史库同步状态与 1-10 年增量同步配置 */}
+        {/* 历史库同步 Split Button：日常增量一键直达 + 历史与存储管理面板 */}
         <div className="ml-auto flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
           {syncStatus && (
             <span title={syncStatus.last_ok_at ? `上次成功同步：${syncStatus.last_ok_at}` : "尚未记录同步时间"}>
@@ -691,71 +700,141 @@ export function DailyReview({ initialLegacy = null }: { initialLegacy?: DailyRev
               {syncStatus.last_ok_at && ` · 同步于 ${new Date(syncStatus.last_ok_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`}
             </span>
           )}
-          <details className="relative">
-            <summary
-              className="inline-flex cursor-pointer list-none items-center gap-1 rounded-lg border border-border/60 px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground"
-              title="选择 1-10 年回溯范围与存储模式并触发增量同步"
+          <div className="inline-flex items-stretch">
+            <button
+              type="button"
+              onClick={() => void sync.start("all")}
+              disabled={sync.busy || sync.pruning}
+              className="inline-flex items-center gap-1 rounded-l-lg border border-border/60 bg-primary/10 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-primary/20 disabled:opacity-50"
+              title="一键拉取最新交易日增量数据"
             >
               <Database className={cn("h-3 w-3", sync.busy && "animate-pulse text-primary")} />
-              {syncStatus?.running ? "同步中…" : "手动同步"}
-            </summary>
-            <div className="absolute right-0 z-30 mt-1.5 w-72 space-y-2.5 rounded-xl border border-border bg-card p-3 text-xs text-foreground shadow-lg">
-              <div className="space-y-1">
-                <label className="block text-[11px] font-medium text-muted-foreground" htmlFor="daily-review-sync-years">
-                  回溯范围
-                </label>
-                <select
-                  id="daily-review-sync-years"
-                  aria-label="回溯范围"
-                  value={syncYears}
-                  onChange={(e) => setSyncYears(Number(e.target.value))}
-                  disabled={sync.busy}
-                  className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-xs"
-                >
-                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((y) => (
-                    <option key={y} value={y}>近 {y} 年</option>
-                  ))}
-                </select>
+              {syncStatus?.running ? "同步中…" : "日常增量同步"}
+            </button>
+            <details className="relative">
+              <summary
+                className="inline-flex h-full cursor-pointer list-none items-center gap-1 rounded-r-lg border border-l-0 border-border/60 px-2 py-1 text-[11px] text-muted-foreground hover:text-foreground"
+                title="历史回溯补拉与存储空间清理"
+              >
+                历史与存储 ▾
+              </summary>
+              <div className="absolute right-0 z-30 mt-1.5 w-80 space-y-3 rounded-xl border border-border bg-card p-3.5 text-xs text-foreground shadow-lg">
+                {/* 区块 1：历史回溯补拉 */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-semibold text-foreground">历史回溯补拉</div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground" htmlFor="daily-review-sync-years">
+                      回溯范围
+                    </label>
+                    <select
+                      id="daily-review-sync-years"
+                      aria-label="回溯范围"
+                      value={syncYears}
+                      onChange={(e) => setSyncYears(Number(e.target.value))}
+                      disabled={sync.busy || sync.pruning}
+                      className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-xs"
+                    >
+                      {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((y) => (
+                        <option key={y} value={y}>近 {y} 年</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground" htmlFor="daily-review-sync-storage">
+                      存储模式
+                    </label>
+                    <select
+                      id="daily-review-sync-storage"
+                      aria-label="存储模式"
+                      value={syncStorage}
+                      onChange={(e) => setSyncStorage(e.target.value === "full" ? "full" : "compact")}
+                      disabled={sync.busy || sync.pruning}
+                      className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-xs"
+                    >
+                      <option value="compact">精简模式（默认，个股按需拉取）</option>
+                      <option value="full">完整审计模式</option>
+                    </select>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    已有日期不重复拉取，仅补缺失/新增交易日
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void sync.start("range", { years: syncYears, storage: syncStorage })}
+                    disabled={sync.busy || sync.pruning}
+                    className="w-full rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                  >
+                    {syncStatus?.running ? "同步中…" : `按近 ${syncYears} 年增量补拉`}
+                  </button>
+                </div>
+
+                {/* 分隔线 + 区块 2：历史数据清理 */}
+                <div className="space-y-2 border-t border-border/60 pt-3">
+                  <div className="text-[11px] font-semibold text-foreground">历史数据清理</div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-muted-foreground" htmlFor="daily-review-prune-target">
+                      清理策略
+                    </label>
+                    <select
+                      id="daily-review-prune-target"
+                      aria-label="清理策略"
+                      value={pruneTarget}
+                      onChange={(e) => {
+                        setPruneTarget(e.target.value);
+                        sync.clearPrunePreview();
+                      }}
+                      disabled={sync.busy || sync.pruning}
+                      className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-xs"
+                    >
+                      {[1, 2, 3, 4, 5, 6, 7, 8, 9].map((y) => (
+                        <option key={y} value={String(y)}>仅保留近 {y} 年</option>
+                      ))}
+                      <option value="cold_stock_only">仅清理 5 日前逐股明细（保留全周期汇总与榜单）</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void sync.previewPrune(pruneOptions)}
+                    disabled={sync.busy || sync.pruning}
+                    className="w-full rounded-lg border border-border/70 px-2.5 py-1.5 text-xs font-medium text-foreground hover:bg-muted/40 disabled:opacity-50"
+                  >
+                    {sync.pruning ? "计算中…" : "预览清理范围"}
+                  </button>
+
+                  {sync.prunePreview && !sync.prunePreview.has_deletable_data && (
+                    <p className="rounded-lg border border-border/60 bg-muted/20 p-2 text-[11px] text-muted-foreground">
+                      当前策略下没有可清理的历史数据。
+                    </p>
+                  )}
+
+                  {sync.prunePreview && sync.prunePreview.has_deletable_data && (
+                    <div className="space-y-2 rounded-lg border border-danger/30 bg-danger/5 p-2.5 text-[11px]">
+                      <div className="space-y-0.5 text-foreground">
+                        {sync.prunePreview.mode === "cold_stock_only" ? (
+                          <div>保留最近 5 个交易日逐股明细{sync.prunePreview.cutoff_day ? `（自 ${sync.prunePreview.cutoff_day} 起）` : ""}</div>
+                        ) : (
+                          <div>截止日期：<span className="font-mono font-semibold">{sync.prunePreview.cutoff_day}</span>（删除此前记录，自动保留 260 日均线缓冲）</div>
+                        )}
+                        <div>预计删除：<span className="font-semibold">{sync.prunePreview.days_to_delete.toLocaleString("zh-CN")}</span> 个交易日（{sync.prunePreview.total_rows_to_delete.toLocaleString("zh-CN")} 行）</div>
+                        <div>预计释放空间：<span className="font-semibold">{formatStorageBytes(sync.prunePreview.estimated_reclaim_bytes)}</span></div>
+                      </div>
+                      <p className="text-[10px] leading-relaxed text-muted-foreground">
+                        仅清理公开市场历史库，不影响私人持仓、成交与交易日志
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void sync.applyPrune(pruneOptions)}
+                        disabled={sync.busy || sync.pruning}
+                        className="w-full rounded-lg bg-danger px-2.5 py-1.5 text-xs font-medium text-white hover:bg-danger/90 disabled:opacity-50"
+                      >
+                        {sync.pruning ? "清理中…" : "确认清理并回收空间"}
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
-              <div className="space-y-1">
-                <label className="block text-[11px] font-medium text-muted-foreground" htmlFor="daily-review-sync-storage">
-                  存储模式
-                </label>
-                <select
-                  id="daily-review-sync-storage"
-                  aria-label="存储模式"
-                  value={syncStorage}
-                  onChange={(e) => setSyncStorage(e.target.value === "full" ? "full" : "compact")}
-                  disabled={sync.busy}
-                  className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-xs"
-                >
-                  <option value="compact">精简模式（默认，个股按需拉取）</option>
-                  <option value="full">完整审计模式</option>
-                </select>
-              </div>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">
-                已有日期不重复拉取，仅补缺失/新增交易日
-              </p>
-              <div className="flex items-center gap-2 pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => void sync.start("range", { years: syncYears, storage: syncStorage })}
-                  disabled={sync.busy}
-                  className="flex-1 rounded-lg bg-primary px-2.5 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
-                >
-                  {syncStatus?.running ? "同步中…" : `按近 ${syncYears} 年增量同步`}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void sync.start("all")}
-                  disabled={sync.busy}
-                  className="rounded-lg border border-border/60 px-2 py-1.5 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
-                >
-                  日常增量
-                </button>
-              </div>
-            </div>
-          </details>
+            </details>
+          </div>
         </div>
       </div>
 

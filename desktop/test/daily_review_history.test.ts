@@ -157,11 +157,25 @@ test("历史回看顶部 KPI 卡：东财原池缺口显式展示公开复算口
     assert.match(text, /13\.1 倍/);
     assert.match(text, /股息率 2\.38%/);
     assert.match(text, /中证历史\(PE-TTM\/全收益股息\) · 中债/);
-    // 3. 1-10Y range selector, storage mode selector, and deduplication note
+    // 3. Split button: 日常增量同步 primary button directly visible + 历史与存储 panel (1-10Y backfill + 1-9Y/cold-stock prune, no danger confirm before preview)
+    assert.match(text, /日常增量同步/);
+    assert.match(text, /历史与存储/);
+    assert.match(text, /历史回溯补拉/);
     assert.match(text, /近 1 年/);
     assert.match(text, /近 10 年/);
     assert.match(text, /精简模式（默认，个股按需拉取）/);
     assert.match(text, /完整审计模式/);
     assert.match(text, /已有日期不重复拉取，仅补缺失\/新增交易日/);
+    assert.match(text, /按近 1 年增量补拉/);
+    assert.match(text, /历史数据清理/);
+    assert.match(text, /仅保留近 1 年/);
+    assert.match(text, /仅保留近 9 年/);
+    assert.match(text, /仅清理 5 日前逐股明细（保留全周期汇总与榜单）/);
+    assert.match(text, /预览清理范围/);
+    assert.doesNotMatch(text, /确认清理并回收空间/);
+    // Ensure 日常增量同步 button appears outside <details>
+    const detailsIdx = html.indexOf("<details");
+    const dailySyncIdx = html.indexOf("日常增量同步");
+    assert.ok(dailySyncIdx > -1 && detailsIdx > -1 && dailySyncIdx < detailsIdx, "日常增量同步主按钮应位于下拉面板外层");
   });
 });

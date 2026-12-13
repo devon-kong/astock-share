@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { JobDeferred, type JobContext, type JobResult } from "../../notify.ts";
 import { ServiceError, type ServiceContext } from "../../service.ts";
-import { LegacyData, accessible, chinaDay, choice, invalidateLegacyCache, num, obj, runProcess, shiftDay, text, validDay } from "./db.ts";
+import { LegacyData, accessible, chinaDay, choice, closeIdleLegacyReaders, invalidateLegacyCache, num, obj, runProcess, shiftDay, text, validDay } from "./db.ts";
 import { retryPendingCloseFacts } from "../review_snapshot.ts";
 import { claimSync, readSyncState } from "./sync_lock.ts";
 
@@ -266,8 +266,151 @@ export function triggerMarketSync(ctx: ServiceContext, scope: SyncScope, opts: O
 export async function marketSyncView(ctx: ServiceContext, q: Record<string,string> = {}) {
   return marketSyncStatus(ctx, q.coverage !== "0");
 }
-export function marketSyncAct(ctx: ServiceContext, body: unknown) {
+type PruneOpts = {
+  mode: "prune_preview" | "prune_apply";
+  keepYears?: number;
+  coldStockOnly: boolean;
+  keepHotDays?: number;
+  runner?: typeof runProcess;
+};
+
+async function runMarketPrune(ctx: ServiceContext, opts: PruneOpts) {
+  const p = new LegacyData(ctx);
+  let syncFile: string | null;
+  let sqlitePath: string;
+  let pythonBin: string;
+  let codeRoot: string;
+  let marketRoot: string;
+  try {
+    if (!p.syncFile || !p.available || !p.pythonExists || !accessible(path.join(p.paths.codeRoot, "stock_market"), true)) {
+      throw new ServiceError("sync_unavailable", "历史库、Python 或清理模块不可用");
+    }
+    syncFile = p.syncFile;
+    sqlitePath = p.paths.sqlite;
+    pythonBin = p.paths.python;
+    codeRoot = p.paths.codeRoot;
+    marketRoot = p.paths.root;
+  } finally {
+    p.close();
+  }
+
+  const args = [
+    "-m", "stock_market.storage_compact", "prune",
+    "--db", sqlitePath,
+    ...(opts.coldStockOnly ? ["--cold-stock-only"] : ["--keep-years", String(opts.keepYears)]),
+    ...(opts.keepHotDays !== undefined ? ["--keep-hot-days", String(opts.keepHotDays)] : []),
+    opts.mode === "prune_apply" ? "--apply" : "--preview",
+  ];
+  const env = { ...process.env, VRA_MARKET_ROOT: marketRoot, PYTHONPATH: codeRoot };
+
+  if (opts.mode === "prune_preview") {
+    const r = await (opts.runner ?? runProcess)(pythonBin, args, { cwd: codeRoot, env, timeout: 120_000 });
+    if (r.timedOut) throw new ServiceError("prune_timeout", "清理预览超时");
+    if (r.code !== 0) {
+      throw new ServiceError("prune_failed", (r.stderr.trim() || r.stdout.trim() || "清理预览失败").slice(0, 500));
+    }
+    try {
+      return JSON.parse(r.stdout.trim()) as Record<string, unknown>;
+    } catch {
+      throw new ServiceError("prune_failed", "清理预览返回了无效 JSON");
+    }
+  }
+
+  // prune_apply: acquire single-flight sync lock
+  const now = new Date();
+  let savedState: Record<string, unknown> = {};
+  const lease = claimSync(syncFile, previous => {
+    savedState = {
+      ...previous,
+      current_scope: null,
+      last_run_at: now.toISOString(),
+      last_error: null,
+      running: true,
+    };
+    return savedState;
+  });
+  if (!lease) {
+    throw new ServiceError("already_running", "同步或清理任务正在运行");
+  }
+
+  try {
+    invalidateLegacyCache();
+    closeIdleLegacyReaders();
+    const r = await (opts.runner ?? runProcess)(pythonBin, args, {
+      cwd: codeRoot,
+      env,
+      timeout: 30 * 60_000,
+      recordWorker: lease.recordWorker,
+    });
+    if (r.timedOut) throw new ServiceError("prune_timeout", "历史数据清理超时");
+    if (r.code !== 0) {
+      throw new ServiceError("prune_failed", (r.stderr.trim() || r.stdout.trim() || "历史数据清理失败").slice(0, 500));
+    }
+    let result: Record<string, unknown>;
+    try {
+      result = JSON.parse(r.stdout.trim()) as Record<string, unknown>;
+    } catch {
+      throw new ServiceError("prune_failed", "历史数据清理返回了无效 JSON");
+    }
+
+    if (opts.keepYears !== undefined) {
+      const prefs = readSyncPrefs(syncFile);
+      if (prefs.years > opts.keepYears) {
+        writeSyncPrefs(syncFile, { ...prefs, years: opts.keepYears });
+      }
+    }
+
+    invalidateLegacyCache();
+    const fresh = new LegacyData(ctx);
+    try {
+      savedState.db_latest_day = fresh.days().at(-1) ?? null;
+    } finally {
+      fresh.close();
+    }
+    savedState.running = false;
+    lease.finish(savedState);
+    return { accepted: true, result, status: marketSyncStatus(ctx) };
+  } catch (err) {
+    savedState.running = false;
+    savedState.last_error = err instanceof Error ? err.message.slice(0, 500) : String(err).slice(0, 500);
+    try {
+      lease.finish(savedState);
+    } catch { /* ignore lock release error if already released */ }
+    throw err;
+  }
+}
+
+export function marketSyncAct(ctx: ServiceContext, body: unknown, opts?: { runner?: typeof runProcess }) {
   const b = obj(body);
+  if (b.action !== undefined) {
+    if (b.action !== "prune_preview" && b.action !== "prune_apply") {
+      throw new ServiceError("bad_request", "无效的同步操作");
+    }
+    if (b.cold_stock_only !== undefined && typeof b.cold_stock_only !== "boolean") {
+      throw new ServiceError("bad_request", "cold_stock_only 必须为布尔值");
+    }
+    const coldStockOnly = b.cold_stock_only === true;
+    const hasYears = b.keep_years !== undefined && b.keep_years !== null;
+    if (coldStockOnly === hasYears) {
+      throw new ServiceError("bad_request", "必须且只能指定保留年限 (1..9) 或仅清理逐股明细之一");
+    }
+    let keepYears: number | undefined;
+    if (hasYears) {
+      if (typeof b.keep_years !== "number" || !Number.isInteger(b.keep_years) || b.keep_years < 1 || b.keep_years > 9) {
+        throw new ServiceError("bad_request", "保留年限必须为 1 到 9 的整数");
+      }
+      keepYears = b.keep_years;
+    }
+    if (b.action === "prune_apply" && b.confirm !== true) {
+      throw new ServiceError("bad_request", "执行清理必须显式确认 confirm=true");
+    }
+    return runMarketPrune(ctx, {
+      mode: b.action,
+      keepYears,
+      coldStockOnly,
+      runner: opts?.runner,
+    });
+  }
   const v = b.scope;
   if (v !== undefined && (typeof v !== "string" || !SCOPES.includes(v as SyncScope))) throw new ServiceError("bad_request","无效的同步范围");
   const day = b.flow_date;
@@ -287,7 +430,7 @@ export function marketSyncAct(ctx: ServiceContext, body: unknown) {
     storage = b.storage as SyncStorageMode;
   }
   const chosenScope = years !== undefined && v === undefined ? "range" : choice(v as string | undefined,SCOPES,"all");
-  return triggerMarketSync(ctx,chosenScope,{flowDay:day as string | undefined,years,storage});
+  return triggerMarketSync(ctx,chosenScope,{flowDay:day as string | undefined,years,storage,runner:opts?.runner});
 }
 export async function legacySyncJob(j: JobContext, scope: Exclude<SyncScope,"all" | "range">): Promise<JobResult> {
   const { result, completion } = startMarketSync(j.ctx,scope,{ now:j.now,scheduledDay:j.day,signal:j.signal });

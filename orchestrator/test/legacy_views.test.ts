@@ -1209,3 +1209,70 @@ test("marketSyncAct validates years (1..10) and storage (compact|full) strictly"
   assert.throws(() => marketSyncAct(ctx, { scope: "range", years: 2.5 }), /回溯年限必须为 1 到 10 的整数/);
   assert.throws(() => marketSyncAct(ctx, { scope: "range", years: 3, storage: "invalid" }), /存储模式必须为 compact 或 full/);
 });
+
+test("marketSyncAct prune_preview and prune_apply enforce validation, lock exclusion, and sync-prefs downgrade", async t => {
+  const { ctx, sqlite } = fixture(t, "unused");
+  // 1. Validation checks
+  assert.throws(() => marketSyncAct(ctx, { action: "prune_preview" }), /必须且只能指定保留年限/);
+  assert.throws(() => marketSyncAct(ctx, { action: "prune_preview", keep_years: 0 }), /保留年限必须为 1 到 9 的整数/);
+  assert.throws(() => marketSyncAct(ctx, { action: "prune_preview", keep_years: 10 }), /保留年限必须为 1 到 9 的整数/);
+  assert.throws(() => marketSyncAct(ctx, { action: "prune_preview", keep_years: 3, cold_stock_only: true }), /必须且只能指定保留年限/);
+  assert.throws(() => marketSyncAct(ctx, { action: "prune_apply", keep_years: 3 }), /confirm=true/);
+  assert.throws(() => marketSyncAct(ctx, { action: "prune_apply", keep_years: 3, confirm: false }), /confirm=true/);
+
+  // Seed sync-prefs.json with years=8
+  const syncFile = syncStore(sqlite)!;
+  fs.mkdirSync(path.dirname(syncFile), { recursive: true });
+  const prefsFile = path.join(path.dirname(syncFile), "sync-prefs.json");
+  fs.writeFileSync(prefsFile, JSON.stringify({ years: 8, storage: "compact" }), "utf8");
+
+  const fakeRunner = async (_cmd: string, args: string[]): Promise<ProcessResult> => {
+    if (args.includes("--preview")) {
+      return {
+        code: 0, timedOut: false, stderr: "",
+        stdout: JSON.stringify({
+          mode: "keep_years", keep_years: 3, cutoff_day: "2023-12-04", ma_buffer_day: "2022-11-10",
+          latest_day: "2026-12-04", days_to_delete: 500, total_rows_to_delete: 12000,
+          table_counts: { market_daily: 12000 }, dated_names_files_to_delete: 0, dated_names_bytes: 0,
+          current_db_bytes: 10485760, estimated_reclaim_bytes: 5242880, skipped_days: {}, has_deletable_data: true,
+        }),
+      };
+    }
+    return {
+      code: 0, timedOut: false, stderr: "",
+      stdout: JSON.stringify({
+        mode: "keep_years", keep_years: 3, before_bytes: 10485760, after_bytes: 4194304,
+        reclaimed_bytes: 6291456, cutoff_day: "2023-12-04", ma_buffer_day: "2022-11-10",
+        deleted_days: 500, deleted_rows_by_table: { market_daily: 12000 }, deleted_dated_names: 0, vacuumed: true,
+      }),
+    };
+  };
+
+  // 2. Preview succeeds
+  const preview = await marketSyncAct(ctx, { action: "prune_preview", keep_years: 3 }, { runner: fakeRunner }) as Record<string, unknown>;
+  assert.equal(preview.mode, "keep_years");
+  assert.equal(preview.days_to_delete, 500);
+  assert.equal(preview.has_deletable_data, true);
+
+  // 3. Lock exclusion: while sync lock is held, prune_apply rejects with already_running
+  const heldLease = claimSync(syncFile, () => ({ running: true, current_scope: "all", last_run_at: new Date().toISOString(), tasks: [] }));
+  assert.ok(heldLease);
+  await assert.rejects(
+    async () => marketSyncAct(ctx, { action: "prune_apply", keep_years: 3, confirm: true }, { runner: fakeRunner }),
+    (err: unknown) => err instanceof Error && "code" in err && (err as { code: string }).code === "already_running",
+  );
+  heldLease.finish({ running: false, current_scope: null, last_run_at: new Date().toISOString(), tasks: [] });
+
+  // 4. Apply succeeds and auto-downgrades sync-prefs.json years from 8 -> 3
+  const applied = await marketSyncAct(ctx, { action: "prune_apply", keep_years: 3, confirm: true }, { runner: fakeRunner }) as {
+    accepted: boolean;
+    result: Record<string, unknown>;
+    status: { prefs: { years: number; storage: string } };
+  };
+  assert.equal(applied.accepted, true);
+  assert.equal(applied.result.reclaimed_bytes, 6291456);
+  assert.equal(applied.status.prefs.years, 3);
+  const savedPrefs = JSON.parse(fs.readFileSync(prefsFile, "utf8")) as { years: number; storage: string };
+  assert.equal(savedPrefs.years, 3);
+  assert.equal(savedPrefs.storage, "compact");
+});

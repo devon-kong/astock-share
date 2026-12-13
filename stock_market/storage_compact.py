@@ -1,11 +1,15 @@
 """Compact storage tables, builders, and cold stock-flow pruning for market.sqlite."""
 from __future__ import annotations
 
+import argparse
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
+import sys
 from typing import Any
 
 
@@ -428,3 +432,585 @@ def prune_cold_stock_flow(
         "vacuumed": vacuumed,
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+
+
+VALID_KEEP_YEARS = tuple(range(1, 10))
+MIN_RETENTION_START = "2015-01-05"
+MA_BUFFER_TRADING_DAYS = 260
+DATED_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
+
+
+def _compute_cutoff_day(latest_day: str, keep_years: int) -> str:
+    """Compute cutoff = max('2015-01-05', latest_day - keep_years), matching range_sync.compute_range_start."""
+    end_d = date.fromisoformat(latest_day)
+    try:
+        candidate = end_d.replace(year=end_d.year - keep_years).isoformat()
+    except ValueError:
+        candidate = end_d.replace(year=end_d.year - keep_years, month=2, day=28).isoformat()
+    return max(MIN_RETENTION_START, candidate)
+
+RETENTION_BUSINESS_TABLES: tuple[str, ...] = (
+    "stock_money_flow_daily",
+    "market_money_flow_daily",
+    "sector_daily_stats",
+    "sina_flow_quality",
+    "sina_flow_session",
+    "sina_flow_observation",
+    "sina_flow_check",
+    "vra_stock_flow",
+    "vra_review_close",
+    "free_flow_coverage",
+    "free_pool_summary",
+    "market_daily",
+    "market_breadth_daily",
+    "connect_daily",
+    "margin_flow_daily",
+    "margin_flow_partial",
+    "review_fact_revision",
+)
+
+RETENTION_MA_BUFFERED_TABLES: tuple[str, ...] = (
+    "index_daily",
+    "benchmark_close_daily",
+)
+
+SNAPSHOT_REF_COLUMNS: frozenset[str] = frozenset({
+    "snapshot_id",
+    "close_snapshot_id",
+    "rank_snapshot_id",
+    "valuation_snapshot_id",
+})
+
+
+def _validate_prune_args(
+    keep_years: int | None,
+    cold_stock_only: bool,
+    keep_hot_days: int,
+) -> str:
+    if not isinstance(cold_stock_only, bool):
+        raise ValueError(f"cold_stock_only 必须为布尔值，收到: {cold_stock_only!r}")
+    if isinstance(keep_hot_days, bool) or not isinstance(keep_hot_days, int) or keep_hot_days < 0:
+        raise ValueError(f"keep_hot_days 必须为非负整数，收到: {keep_hot_days!r}")
+    has_years = keep_years is not None
+    if cold_stock_only == has_years:
+        raise ValueError("必须且只能指定 cold_stock_only=True 或 keep_years (1..9) 之一")
+    if has_years:
+        if isinstance(keep_years, bool) or not isinstance(keep_years, int) or keep_years not in VALID_KEEP_YEARS:
+            raise ValueError(f"keep_years 必须为 1..9 的整数，收到: {keep_years!r}")
+        return "keep_years"
+    return "cold_stock_only"
+
+
+def _detect_latest_day(db: sqlite3.Connection) -> str | None:
+    candidates: list[str] = []
+    for table, col, where in (
+        ("index_daily", "trade_date", ""),
+        ("market_daily", "trade_date", ""),
+        ("calendar_day", "day", "WHERE calendar_code='SSE' AND session IN ('full','half')"),
+    ):
+        if not _has_table(db, table):
+            continue
+        row = db.execute(f"SELECT MAX({col}) FROM {table} {where}").fetchone()
+        if row and row[0]:
+            candidates.append(str(row[0]))
+    if not candidates:
+        return None
+    # Prefer index_daily / market_daily latest archived trade_date when available
+    return candidates[0]
+
+
+def _compute_ma_buffer_day(db: sqlite3.Connection, cutoff_day: str) -> str:
+    if not _has_table(db, "calendar_day"):
+        return cutoff_day
+    rows = db.execute(
+        "SELECT day FROM calendar_day "
+        "WHERE calendar_code='SSE' AND session IN ('full','half') AND day < ? "
+        "ORDER BY day DESC LIMIT ?",
+        (cutoff_day, MA_BUFFER_TRADING_DAYS),
+    ).fetchall()
+    if len(rows) < MA_BUFFER_TRADING_DAYS:
+        return str(rows[-1][0]) if rows else cutoff_day
+    return str(rows[-1][0])
+
+
+def _scan_dated_names_before(db_path: Path, cutoff_day: str) -> tuple[list[Path], int]:
+    dated_dir = db_path.parent / "raw" / "dated-names"
+    if not dated_dir.is_dir():
+        return [], 0
+    matched: list[Path] = []
+    total_bytes = 0
+    for entry in sorted(dated_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        if not DATED_NAME_RE.match(entry.name):
+            continue
+        if entry.stem < cutoff_day:
+            matched.append(entry)
+            try:
+                total_bytes += entry.stat().st_size
+            except OSError:
+                pass
+    return matched, total_bytes
+
+
+def _estimate_reclaim_bytes(
+    db: sqlite3.Connection,
+    table_counts: dict[str, int],
+    current_db_bytes: int,
+) -> int:
+    total_del = sum(table_counts.values())
+    if total_del <= 0 or current_db_bytes <= 0:
+        return 0
+
+    # Prefer SQLite dbstat virtual table when compiled in
+    try:
+        db.execute("SELECT 1 FROM dbstat LIMIT 1").fetchone()
+        has_dbstat = True
+    except sqlite3.Error:
+        has_dbstat = False
+
+    if has_dbstat:
+        estimated = 0
+        for tbl, del_rows in table_counts.items():
+            if del_rows <= 0 or not _has_table(db, tbl):
+                continue
+            total_rows_row = db.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+            total_rows = int(total_rows_row[0]) if total_rows_row else 0
+            if total_rows <= 0:
+                continue
+            # Include table + all its indexes
+            idx_names = [
+                str(r[0]) for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=?",
+                    (tbl,),
+                ).fetchall()
+            ]
+            names = [tbl, *idx_names]
+            placeholders = ",".join("?" for _ in names)
+            sz_row = db.execute(
+                f"SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name IN ({placeholders})",
+                names,
+            ).fetchone()
+            tbl_bytes = int(sz_row[0]) if sz_row else 0
+            estimated += int(tbl_bytes * min(1.0, del_rows / total_rows))
+        return min(current_db_bytes, estimated)
+
+    # Fallback: proportional row ratio across all user tables
+    all_tables = [
+        str(r[0]) for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    ]
+    total_db_rows = 0
+    for tbl in all_tables:
+        row = db.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()
+        total_db_rows += int(row[0]) if row else 0
+    if total_db_rows <= 0:
+        return 0
+    return min(current_db_bytes, int(current_db_bytes * min(1.0, total_del / total_db_rows)))
+
+
+def _delete_orphan_snapshots(db: sqlite3.Connection) -> int:
+    if not _has_table(db, "source_snapshot"):
+        return 0
+    tables = [
+        str(r[0]) for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' AND name != 'source_snapshot'"
+        ).fetchall()
+    ]
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS _live_snapshot_ids (id INTEGER PRIMARY KEY)")
+    db.execute("DELETE FROM _live_snapshot_ids")
+
+    for tbl in tables:
+        ref_cols: set[str] = set()
+        for fk in db.execute(f'PRAGMA foreign_key_list("{tbl}")').fetchall():
+            # fk = (id, seq, table, from, to, on_update, on_delete, match)
+            if str(fk[2]) == "source_snapshot":
+                ref_cols.add(str(fk[3]))
+        for col_info in db.execute(f'PRAGMA table_info("{tbl}")').fetchall():
+            col_name = str(col_info[1])
+            if col_name in SNAPSHOT_REF_COLUMNS:
+                ref_cols.add(col_name)
+        for col in sorted(ref_cols):
+            db.execute(
+                f'INSERT OR IGNORE INTO _live_snapshot_ids(id) '
+                f'SELECT DISTINCT "{col}" FROM "{tbl}" WHERE "{col}" IS NOT NULL'
+            )
+
+    cur = db.execute(
+        "DELETE FROM source_snapshot WHERE snapshot_id NOT IN (SELECT id FROM _live_snapshot_ids)"
+    )
+    db.execute("DROP TABLE IF EXISTS _live_snapshot_ids")
+    return cur.rowcount
+
+
+def preview_retention_prune(
+    db_path: Path,
+    *,
+    keep_years: int | None = None,
+    cold_stock_only: bool = False,
+    keep_hot_days: int = 5,
+) -> dict[str, Any]:
+    """Read-only preview of retention or cold-stock-flow pruning."""
+    mode = _validate_prune_args(keep_years, cold_stock_only, keep_hot_days)
+    db_file = Path(db_path).resolve()
+    if not db_file.is_file():
+        raise FileNotFoundError(f"数据库不存在: {db_file}")
+
+    current_db_bytes = db_file.stat().st_size
+    uri = f"{db_file.as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        latest_day = _detect_latest_day(db)
+
+        if mode == "cold_stock_only":
+            if not _has_table(db, "stock_money_flow_daily"):
+                return {
+                    "mode": mode,
+                    "keep_years": None,
+                    "cutoff_day": None,
+                    "ma_buffer_day": None,
+                    "latest_day": latest_day,
+                    "days_to_delete": 0,
+                    "total_rows_to_delete": 0,
+                    "table_counts": {},
+                    "dated_names_files_to_delete": 0,
+                    "dated_names_bytes": 0,
+                    "current_db_bytes": current_db_bytes,
+                    "estimated_reclaim_bytes": 0,
+                    "skipped_days": {},
+                    "has_deletable_data": False,
+                }
+            all_days = [
+                str(r[0]) for r in db.execute(
+                    "SELECT DISTINCT trade_date FROM stock_money_flow_daily ORDER BY trade_date DESC"
+                ).fetchall()
+            ]
+            kept_days = all_days[:keep_hot_days]
+            cold_days = all_days[keep_hot_days:]
+            prunable_days: list[str] = []
+            skipped_days: dict[str, list[str]] = {}
+            for day in cold_days:
+                ready, missing = check_day_compact_ready(db, day)
+                if ready:
+                    prunable_days.append(day)
+                else:
+                    skipped_days[day] = missing
+
+            prunable_rows = 0
+            if prunable_days:
+                placeholders = ",".join("?" for _ in prunable_days)
+                row = db.execute(
+                    f"SELECT COUNT(*) FROM stock_money_flow_daily WHERE trade_date IN ({placeholders})",
+                    prunable_days,
+                ).fetchone()
+                prunable_rows = int(row[0]) if row else 0
+
+            table_counts = {"stock_money_flow_daily": prunable_rows} if prunable_rows > 0 else {}
+            est_bytes = _estimate_reclaim_bytes(db, table_counts, current_db_bytes)
+            cutoff_day = kept_days[-1] if kept_days else None
+            return {
+                "mode": mode,
+                "keep_years": None,
+                "cutoff_day": cutoff_day,
+                "ma_buffer_day": None,
+                "latest_day": latest_day,
+                "days_to_delete": len(prunable_days),
+                "total_rows_to_delete": prunable_rows,
+                "table_counts": table_counts,
+                "dated_names_files_to_delete": 0,
+                "dated_names_bytes": 0,
+                "current_db_bytes": current_db_bytes,
+                "estimated_reclaim_bytes": est_bytes,
+                "skipped_days": skipped_days,
+                "has_deletable_data": prunable_rows > 0,
+            }
+
+        # mode == "keep_years"
+        assert keep_years is not None
+        if not latest_day:
+            return {
+                "mode": mode,
+                "keep_years": keep_years,
+                "cutoff_day": None,
+                "ma_buffer_day": None,
+                "latest_day": None,
+                "days_to_delete": 0,
+                "total_rows_to_delete": 0,
+                "table_counts": {},
+                "dated_names_files_to_delete": 0,
+                "dated_names_bytes": 0,
+                "current_db_bytes": current_db_bytes,
+                "estimated_reclaim_bytes": 0,
+                "skipped_days": {},
+                "has_deletable_data": False,
+            }
+
+        cutoff_day = _compute_cutoff_day(latest_day, keep_years)
+        ma_buffer_day = _compute_ma_buffer_day(db, cutoff_day)
+
+        table_counts: dict[str, int] = {}
+        deleted_day_set: set[str] = set()
+
+        for tbl in RETENTION_BUSINESS_TABLES:
+            if not _has_table(db, tbl):
+                continue
+            cnt = int(db.execute(
+                f'SELECT COUNT(*) FROM "{tbl}" WHERE trade_date < ?', (cutoff_day,)
+            ).fetchone()[0])
+            if cnt > 0:
+                table_counts[tbl] = cnt
+                for r in db.execute(
+                    f'SELECT DISTINCT trade_date FROM "{tbl}" WHERE trade_date < ?', (cutoff_day,)
+                ).fetchall():
+                    deleted_day_set.add(str(r[0]))
+
+        for tbl in RETENTION_MA_BUFFERED_TABLES:
+            if not _has_table(db, tbl):
+                continue
+            cnt = int(db.execute(
+                f'SELECT COUNT(*) FROM "{tbl}" WHERE trade_date < ?', (ma_buffer_day,)
+            ).fetchone()[0])
+            if cnt > 0:
+                table_counts[tbl] = cnt
+                for r in db.execute(
+                    f'SELECT DISTINCT trade_date FROM "{tbl}" WHERE trade_date < ?', (ma_buffer_day,)
+                ).fetchall():
+                    deleted_day_set.add(str(r[0]))
+
+        dated_files, dated_bytes = _scan_dated_names_before(db_file, cutoff_day)
+        total_rows = sum(table_counts.values())
+        est_db_bytes = _estimate_reclaim_bytes(db, table_counts, current_db_bytes)
+        est_total_bytes = est_db_bytes + dated_bytes
+
+        return {
+            "mode": mode,
+            "keep_years": keep_years,
+            "cutoff_day": cutoff_day,
+            "ma_buffer_day": ma_buffer_day,
+            "latest_day": latest_day,
+            "days_to_delete": len(deleted_day_set),
+            "total_rows_to_delete": total_rows,
+            "table_counts": table_counts,
+            "dated_names_files_to_delete": len(dated_files),
+            "dated_names_bytes": dated_bytes,
+            "current_db_bytes": current_db_bytes,
+            "estimated_reclaim_bytes": est_total_bytes,
+            "skipped_days": {},
+            "has_deletable_data": total_rows > 0 or len(dated_files) > 0,
+        }
+
+
+def apply_retention_prune(
+    db_path: Path,
+    *,
+    keep_years: int | None = None,
+    cold_stock_only: bool = False,
+    keep_hot_days: int = 5,
+    vacuum: bool = True,
+) -> dict[str, Any]:
+    """Execute retention or cold-stock-flow pruning, orphan snapshot cleanup, and VACUUM."""
+    mode = _validate_prune_args(keep_years, cold_stock_only, keep_hot_days)
+    db_file = Path(db_path).resolve()
+    if not db_file.is_file():
+        raise FileNotFoundError(f"数据库不存在: {db_file}")
+
+    before_bytes = db_file.stat().st_size
+
+    with closing(sqlite3.connect(str(db_file))) as db:
+        db.execute("PRAGMA busy_timeout = 5000")
+        db.execute("PRAGMA foreign_keys = ON")
+
+        if mode == "cold_stock_only":
+            res = prune_cold_stock_flow(db, keep_days=keep_hot_days, vacuum=False)
+            deleted_rows_by_table: dict[str, int] = {}
+            if res["deleted_rows"] > 0:
+                deleted_rows_by_table["stock_money_flow_daily"] = int(res["deleted_rows"])
+                with db:
+                    orphan_snaps = _delete_orphan_snapshots(db)
+                if orphan_snaps > 0:
+                    deleted_rows_by_table["source_snapshot"] = orphan_snaps
+
+            vacuumed = False
+            if vacuum and res["deleted_rows"] > 0:
+                db.execute("VACUUM")
+                vacuumed = True
+
+            qc = db.execute("PRAGMA quick_check").fetchall()
+            if qc != [("ok",)]:
+                raise RuntimeError(f"PRAGMA quick_check 失败: {qc!r}")
+            fkc = db.execute("PRAGMA foreign_key_check").fetchall()
+            if fkc:
+                raise RuntimeError(f"PRAGMA foreign_key_check 发现外键异常: {fkc[:5]!r}")
+
+            after_bytes = db_file.stat().st_size
+            reclaimed_bytes = max(0, before_bytes - after_bytes)
+            kept_days = res["kept_days"]
+            return {
+                "mode": mode,
+                "keep_years": None,
+                "before_bytes": before_bytes,
+                "after_bytes": after_bytes,
+                "reclaimed_bytes": reclaimed_bytes,
+                "cutoff_day": kept_days[-1] if kept_days else None,
+                "ma_buffer_day": None,
+                "deleted_days": len(res["pruned_days"]),
+                "deleted_rows_by_table": deleted_rows_by_table,
+                "deleted_dated_names": 0,
+                "skipped_days": res["skipped_days"],
+                "vacuumed": vacuumed,
+            }
+
+        # mode == "keep_years"
+        assert keep_years is not None
+        latest_day = _detect_latest_day(db)
+        if not latest_day:
+            return {
+                "mode": mode,
+                "keep_years": keep_years,
+                "before_bytes": before_bytes,
+                "after_bytes": before_bytes,
+                "reclaimed_bytes": 0,
+                "cutoff_day": None,
+                "ma_buffer_day": None,
+                "deleted_days": 0,
+                "deleted_rows_by_table": {},
+                "deleted_dated_names": 0,
+                "vacuumed": False,
+            }
+
+        cutoff_day = _compute_cutoff_day(latest_day, keep_years)
+        ma_buffer_day = _compute_ma_buffer_day(db, cutoff_day)
+
+        deleted_rows_by_table = {}
+        deleted_day_set: set[str] = set()
+
+        with db:
+            for tbl in RETENTION_BUSINESS_TABLES:
+                if not _has_table(db, tbl):
+                    continue
+                for r in db.execute(
+                    f'SELECT DISTINCT trade_date FROM "{tbl}" WHERE trade_date < ?', (cutoff_day,)
+                ).fetchall():
+                    deleted_day_set.add(str(r[0]))
+                cur = db.execute(f'DELETE FROM "{tbl}" WHERE trade_date < ?', (cutoff_day,))
+                if cur.rowcount > 0:
+                    deleted_rows_by_table[tbl] = cur.rowcount
+
+            for tbl in RETENTION_MA_BUFFERED_TABLES:
+                if not _has_table(db, tbl):
+                    continue
+                for r in db.execute(
+                    f'SELECT DISTINCT trade_date FROM "{tbl}" WHERE trade_date < ?', (ma_buffer_day,)
+                ).fetchall():
+                    deleted_day_set.add(str(r[0]))
+                cur = db.execute(f'DELETE FROM "{tbl}" WHERE trade_date < ?', (ma_buffer_day,))
+                if cur.rowcount > 0:
+                    deleted_rows_by_table[tbl] = cur.rowcount
+
+            orphan_snaps = _delete_orphan_snapshots(db)
+            if orphan_snaps > 0:
+                deleted_rows_by_table["source_snapshot"] = orphan_snaps
+
+        # Remove expired raw/dated-names/YYYY-MM-DD.json
+        dated_files, _ = _scan_dated_names_before(db_file, cutoff_day)
+        deleted_dated_names = 0
+        deleted_dated_names_bytes = 0
+        for f in dated_files:
+            try:
+                sz = f.stat().st_size
+                f.unlink()
+                deleted_dated_names += 1
+                deleted_dated_names_bytes += sz
+            except OSError:
+                pass
+
+        # Clean expired gaps in .vra-sync/review-gaps.sqlite if present
+        gaps_db_path = db_file.parent / ".vra-sync" / "review-gaps.sqlite"
+        if gaps_db_path.is_file():
+            with closing(sqlite3.connect(str(gaps_db_path))) as gdb:
+                gdb.execute("PRAGMA busy_timeout = 5000")
+                with gdb:
+                    for gtbl in ("gap", "attempt"):
+                        if _has_table(gdb, gtbl):
+                            gdb.execute(f'DELETE FROM "{gtbl}" WHERE day < ?', (cutoff_day,))
+
+        total_deleted_rows = sum(deleted_rows_by_table.values())
+        vacuumed = False
+        if vacuum and total_deleted_rows > 0:
+            db.execute("VACUUM")
+            vacuumed = True
+
+        qc = db.execute("PRAGMA quick_check").fetchall()
+        if qc != [("ok",)]:
+            raise RuntimeError(f"PRAGMA quick_check 失败: {qc!r}")
+        fkc = db.execute("PRAGMA foreign_key_check").fetchall()
+        if fkc:
+            raise RuntimeError(f"PRAGMA foreign_key_check 发现外键异常: {fkc[:5]!r}")
+
+    after_bytes = db_file.stat().st_size
+    reclaimed_bytes = max(0, before_bytes - after_bytes) + deleted_dated_names_bytes
+
+    return {
+        "mode": mode,
+        "keep_years": keep_years,
+        "before_bytes": before_bytes,
+        "after_bytes": after_bytes,
+        "reclaimed_bytes": reclaimed_bytes,
+        "cutoff_day": cutoff_day,
+        "ma_buffer_day": ma_buffer_day,
+        "deleted_days": len(deleted_day_set),
+        "deleted_rows_by_table": deleted_rows_by_table,
+        "deleted_dated_names": deleted_dated_names,
+        "vacuumed": vacuumed,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m stock_market.storage_compact",
+        description="Compact storage and retention prune utilities for market.sqlite",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_prune = sub.add_parser("prune", help="Preview or apply historical retention / cold stock-flow pruning")
+    mode_group = p_prune.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument("--keep-years", type=int, default=None, help="Keep latest N years (1..9)")
+    mode_group.add_argument("--cold-stock-only", action="store_true", help="Prune cold stock_money_flow_daily only")
+
+    action_group = p_prune.add_mutually_exclusive_group()
+    action_group.add_argument("--preview", action="store_true", help="Read-only preview (default)")
+    action_group.add_argument("--apply", action="store_true", help="Execute deletion and VACUUM")
+
+    p_prune.add_argument("--keep-hot-days", type=int, default=5, help="Hot trading days to keep for cold-stock prune")
+    p_prune.add_argument("--no-vacuum", action="store_true", help="Skip VACUUM on apply")
+    p_prune.add_argument("--db", type=Path, default=None, help="Path to market.sqlite")
+
+    args = parser.parse_args(argv)
+    if args.command == "prune":
+        db_path = args.db
+        if db_path is None:
+            from .sources import ROOT
+            db_path = ROOT / "data" / "market.sqlite"
+        if args.apply:
+            res = apply_retention_prune(
+                db_path,
+                keep_years=args.keep_years,
+                cold_stock_only=bool(args.cold_stock_only),
+                keep_hot_days=args.keep_hot_days,
+                vacuum=not args.no_vacuum,
+            )
+        else:
+            res = preview_retention_prune(
+                db_path,
+                keep_years=args.keep_years,
+                cold_stock_only=bool(args.cold_stock_only),
+                keep_hot_days=args.keep_hot_days,
+            )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

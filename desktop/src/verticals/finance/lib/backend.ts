@@ -31,8 +31,8 @@ import type { ReportSource, ToolReceipt } from "./chatSources.ts";
 import type { UpdateActionName, UpdateInfo } from "./update.ts";
 import type {
   DailyReviewLegacyResponse, FlowHorizon, FlowSignal, MacroCalendarResponse, MarketFilter,
-  MarketSyncStatus, MarketSyncTriggerResult, MarketTrendsResponse, MoneyFlowResponse,
-  SyncScope, TrendInterval, TurnoverScope,
+  MarketPruneApplyResponse, MarketPrunePreview, MarketSyncStatus, MarketSyncTriggerResult,
+  MarketTrendsResponse, MoneyFlowResponse, SyncScope, TrendInterval, TurnoverScope,
 } from "./legacyTypes.ts";
 
 export class ApiError extends Error {
@@ -419,6 +419,18 @@ export const backend = {
       ? { scope, flow_date: opts }
       : { scope, flow_date: opts?.flowDate, years: opts?.years, storage: opts?.storage };
     return call<MarketSyncTriggerResult>("/view/market_sync", { method: "POST", body: JSON.stringify(payload) });
+  },
+  previewMarketPrune: (opts: { keepYears?: number; coldStockOnly?: boolean }) => {
+    const payload = opts.coldStockOnly
+      ? { action: "prune_preview", cold_stock_only: true }
+      : { action: "prune_preview", keep_years: opts.keepYears };
+    return call<MarketPrunePreview>("/view/market_sync", { method: "POST", body: JSON.stringify(payload) });
+  },
+  applyMarketPrune: (opts: { keepYears?: number; coldStockOnly?: boolean; confirm: true }) => {
+    const payload = opts.coldStockOnly
+      ? { action: "prune_apply", cold_stock_only: true, confirm: true }
+      : { action: "prune_apply", keep_years: opts.keepYears, confirm: true };
+    return call<MarketPruneApplyResponse>("/view/market_sync", { method: "POST", body: JSON.stringify(payload) });
   },
   /** M2: 每日复盘历史与全维度视图 */
   dailyReviewLegacy: (params: { date?: string; market?: MarketFilter } = {}, signal?: AbortSignal) => {

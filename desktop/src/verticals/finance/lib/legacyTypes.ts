@@ -90,6 +90,44 @@ export interface MarketSyncTriggerResult {
   status: MarketSyncStatus;
 }
 
+export interface MarketPrunePreview {
+  mode: "keep_years" | "cold_stock_only";
+  keep_years: number | null;
+  cutoff_day: string | null;
+  ma_buffer_day: string | null;
+  latest_day: string | null;
+  days_to_delete: number;
+  total_rows_to_delete: number;
+  table_counts: Record<string, number>;
+  dated_names_files_to_delete: number;
+  dated_names_bytes: number;
+  current_db_bytes: number;
+  estimated_reclaim_bytes: number;
+  skipped_days: Record<string, string[]>;
+  has_deletable_data: boolean;
+}
+
+export interface MarketPruneResult {
+  mode: "keep_years" | "cold_stock_only";
+  keep_years: number | null;
+  before_bytes: number;
+  after_bytes: number;
+  reclaimed_bytes: number;
+  cutoff_day: string | null;
+  ma_buffer_day: string | null;
+  deleted_days: number;
+  deleted_rows_by_table: Record<string, number>;
+  deleted_dated_names: number;
+  skipped_days?: Record<string, string[]>;
+  vacuumed: boolean;
+}
+
+export interface MarketPruneApplyResponse {
+  accepted: boolean;
+  result: MarketPruneResult;
+  status: MarketSyncStatus;
+}
+
 /* ==================== 2. daily_review_legacy（M2） ==================== */
 
 export interface LegacyIndexSnapshot {
